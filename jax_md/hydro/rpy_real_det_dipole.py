@@ -213,6 +213,13 @@ def mr_grand_apply_blocks(prepared: PreparedGrandReal,
   out = out + jnp.einsum('nab,nb->na', prepared.self_blocks, q11)
   cross = jnp.einsum('eab,eb->ea', prepared.cross_blocks,
                      q11[prepared.senders])
+  # TODO(perf): with a Dense list, ``receivers == repeat(arange(n), max_k)`` and
+  # this is a contiguous row reduction -- see ``rpy_real_det._sum_by_receiver``.
+  # Needs ``max_k`` on ``PreparedGrandReal`` (statically: this pytree is traced,
+  # so an int field would arrive as a tracer), and ``_empty_prepared`` would
+  # need a value for it.  Valid only when ``not include_ordered_backflow``: the
+  # OrderedSparse path concatenates ``[fwd, rev]`` and sets
+  # ``receivers2 = concatenate([receivers, senders])``, destroying the pattern.
   out = out + ops.segment_sum(cross, prepared.receivers, n)
   U, D = flat_to_grand(out)
   return U, traceless(D)
@@ -319,7 +326,14 @@ def _build_pair_contrib_grand_fn(a: float, xi: float, eta: float):
 
 
 def _normalize_edges(neighbor_idx, neighbor_mask, neighbor_format, n_particles):
-  """Normalize Dense/Sparse neighbor-list formats to flat receiver/sender arrays."""
+  """Normalize Dense/Sparse neighbor-list formats to flat receiver/sender arrays.
+
+  TODO(perf): Dense receiver-side sums downstream are contiguous row reductions
+  over ``(n_particles, max_neighbors)`` (see ``rpy_real_det._sum_by_receiver``),
+  so this helper would return that shape as a fourth value -- ``None`` for
+  Sparse/OrderedSparse, and ``None`` (not ``(n_particles, 0)``) for the empty
+  ``max_neighbors == 0`` branch below, whose arrays are ``(0,)``.
+  """
   uses_sparse = partition.is_sparse(neighbor_format)
   if not uses_sparse:
     if neighbor_idx.ndim == 1:
@@ -444,6 +458,12 @@ def _build_mr_core_lattice_grand(
           prefactor_uf=prefactor_uf, prefactor_uc=prefactor_uc,
           prefactor_dc=prefactor_dc, pair_eps2=pair_eps2,
           self_dipole=self_dipole)
+      # TODO(perf): Dense row reduction (``rpy_real_det._sum_by_receiver``)
+      # applies to both sums below, but ONLY for the unchunked call further
+      # down: the ``lax.scan`` branch pads to ``n_chunks * chunk_size`` and its
+      # chunk boundaries do not align with neighbor rows, so a scanned batch
+      # must keep ``segment_sum``.  Pass the row shape from the caller, as
+      # ``rpy_real_det`` does (row shape unchunked, ``None`` inside the scan).
       velocities = velocities + ops.segment_sum(contrib_u.sum(axis=1), receivers_batch, n_particles)
       gradients = gradients + ops.segment_sum(contrib_d.sum(axis=1), receivers_batch, n_particles)
 
@@ -677,6 +697,10 @@ def _build_mr_core_min_image_grand(
         prefactor_uf=prefactor_uf, prefactor_uc=prefactor_uc,
         prefactor_dc=prefactor_dc, pair_eps2=pair_eps2,
         self_dipole=self_dipole)
+    # TODO(perf): Dense receivers are ``repeat(arange(n_particles), max_k)``, so
+    # both sums below are contiguous row reductions -- see
+    # ``rpy_real_det._sum_by_receiver``.  Nothing pads or reorders the edges on
+    # this path, making it the exact analogue of the min-image kernel there.
     velocities = velocities + ops.segment_sum(contrib_u, receivers, n_particles)
     gradients = gradients + ops.segment_sum(contrib_d, receivers, n_particles)
 

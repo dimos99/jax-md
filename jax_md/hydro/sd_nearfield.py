@@ -331,6 +331,16 @@ class PreparedNearField(NamedTuple):
     receivers, senders: ``(E,)`` int32 directed-edge endpoints.
     has_neighbor: ``(N,)`` bool -- >=1 live lubrication edge (same mask as
       ``diagonal_FU_mask_prepared``).
+
+  TODO(perf): a Dense edge list has ``receivers == repeat(arange(N), max_k)``,
+  which makes the ``segment_sum`` in :func:`apply_prepared_blocks` (and its
+  ``_FU`` twin) a contiguous row reduction over ``(N, max_k)`` -- see
+  ``rpy_real_det._sum_by_receiver``.  Exploiting it here needs ``max_k`` on this
+  struct, and a plain int field would not survive: the pytree is passed traced
+  (``sd_saddle.py``, ``prepared_nf`` is a traced trailing arg), so the field
+  would arrive as a tracer while ``reshape`` needs static dims.  Storing
+  ``receivers`` itself as ``(N, max_k)`` for Dense would carry the shape
+  statically instead, at the cost of the ``(E,)`` contract above.
   """
   self_blocks: jnp.ndarray
   cross_blocks: jnp.ndarray
@@ -350,6 +360,8 @@ def apply_prepared_blocks(prepared: PreparedNearField, gen_velocity):
   out = jnp.einsum('nab,nb->na', prepared.self_blocks, gv)
   cross = jnp.einsum('eab,eb->ea', prepared.cross_blocks,
                      gv[prepared.senders])
+  # TODO(perf): Dense row reduction blocked on ``max_k`` -- see the TODO in the
+  # ``PreparedNearField`` docstring.
   return out + ops.segment_sum(cross, prepared.receivers, n)
 
 
@@ -365,6 +377,9 @@ def apply_prepared_blocks_FU(prepared: PreparedNearField, u6):
   out = jnp.einsum('nab,nb->na', prepared.self_blocks[:, :6, :6], u6)
   cross = jnp.einsum('eab,eb->ea', prepared.cross_blocks[:, :6, :6],
                      u6[prepared.senders])
+  # TODO(perf): as in :func:`apply_prepared_blocks`, and this is the hottest
+  # near-field site -- the Chebyshev-Schur inner matvec runs once per GMRES
+  # iteration, so it is where a Dense row reduction would pay most.
   return out + ops.segment_sum(cross, prepared.receivers, n)
 
 
@@ -581,6 +596,11 @@ def build_nearfield_resistance(
     contrib = (jnp.einsum('eab,eb->ea', R_self, g_recv)
                + jnp.einsum('eab,eb->ea', R_cross, g_send))
     contrib = jnp.where(edge_mask[:, None], contrib, 0.0)
+    # TODO(perf): in the Dense branch of ``_edge_geometry`` the receivers are
+    # ``repeat(arange(N), max_k)``, so this is a contiguous row reduction over
+    # ``(N, max_k)`` -- see ``rpy_real_det._sum_by_receiver``.  Both dims are
+    # static here and no path pads or reorders the edges, so the rewrite is
+    # mechanical; the Sparse branch must keep ``segment_sum``.
     return ops.segment_sum(contrib, receivers, N)
 
   _pref_diag = _kim_karrila_prefactors(a, eta)
@@ -611,6 +631,8 @@ def build_nearfield_resistance(
     diag_C = XC[:, None] * rh2 + YC[:, None] * (1.0 - rh2)     # (E,3) rotation
     diag_edge = jnp.concatenate([diag_A, diag_C], axis=-1)     # (E,6)
     diag_edge = jnp.where(edge_mask[:, None], diag_edge, 0.0)
+    # TODO(perf): Dense row reduction applies to both sums below, exactly as in
+    # ``_core`` -- see ``rpy_real_det._sum_by_receiver``.
     diag6 = ops.segment_sum(diag_edge, receivers, N)          # (N,6)
     # A particle is "neighbored" iff it has >=1 live lubrication edge -- the
     # exact mask the near-field Brownian Shift/Proj separation needs (matches
@@ -628,6 +650,8 @@ def build_nearfield_resistance(
     m = edge_mask[:, None, None]
     R_self = jnp.where(m, R_self, 0.0)
     R_cross = jnp.where(m, R_cross, 0.0)
+    # TODO(perf): Dense row reduction applies to both sums below (prepare-time,
+    # so once per configuration) -- see ``rpy_real_det._sum_by_receiver``.
     self_blocks = ops.segment_sum(R_self, receivers, N)
     has_neighbor = ops.segment_sum(
         edge_mask.astype(jnp.int32), receivers, N) > 0
