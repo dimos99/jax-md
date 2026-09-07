@@ -154,6 +154,19 @@ def _build_pair_contrib_fn(a: float, xi: float, eta: float):
     return self_factor, pair_eps2_scalar, prefactor_scalar, pair_contrib
 
 
+def _sum_by_receiver(contrib, receivers, N, dense_rows):
+    """Accumulate per-edge contributions onto their receiving particle.
+
+    ``dense_rows`` is ``(N, max_neighbors)`` when the edge list came from a
+    Dense neighbor list, whose receivers are ``repeat(arange(N), max_neighbors)``.
+    The segment sum is then a contiguous row reduction, so writing it as one
+    avoids emitting a scatter over the whole neighbor capacity.
+    """
+    if dense_rows is None:
+        return ops.segment_sum(contrib, receivers, N)
+    return contrib.reshape(dense_rows + contrib.shape[1:]).sum(axis=1)
+
+
 def _build_mr_core_lattice(
     a: float,
     xi: float,
@@ -213,6 +226,7 @@ def _build_mr_core_lattice(
             receivers = jnp.repeat(idx_i, max_neighbors)
             senders = neighbor_idx_masked.ravel()
             flat_mask = neighbor_mask.ravel()
+            dense_rows = (N, max_neighbors)
         else:
             # Sparse / OrderedSparse: neighbor_idx shape (2, capacity)
             if neighbor_idx.ndim == 1:
@@ -225,6 +239,7 @@ def _build_mr_core_lattice(
             receivers = jnp.where(neighbor_mask, neighbor_idx[0], 0)
             senders = jnp.where(neighbor_mask, neighbor_idx[1], 0)
             flat_mask = neighbor_mask
+            dense_rows = None
 
         # --- Shared accumulation (lattice kernel) ---
         zero_mask = (jnp.arange(n_images, dtype=jnp.int32) == zero_image_index)[None, :]
@@ -236,6 +251,7 @@ def _build_mr_core_lattice(
             receivers_batch: jnp.ndarray,
             senders_batch: jnp.ndarray,
             edge_mask_batch: jnp.ndarray,
+            rows: Optional[tuple] = None,
         ) -> jnp.ndarray:
             xi_vec = x_real[receivers_batch][:, None, :]
             xj = x_real[senders_batch][:, None, :]
@@ -251,7 +267,8 @@ def _build_mr_core_lattice(
             contrib_i = pair_contrib(
                 rij, r2, mask_pairs, forces_senders,
                 prefactor=prefactor, pair_eps2=pair_eps2).sum(axis=1)
-            velocities = velocities + ops.segment_sum(contrib_i, receivers_batch, N)
+            velocities = velocities + _sum_by_receiver(
+                contrib_i, receivers_batch, N, rows)
 
             if include_ordered_backflow:
                 forces_receivers = forces[receivers_batch][:, None, :]
@@ -266,7 +283,8 @@ def _build_mr_core_lattice(
         pair_image_limit = 32_000_000
 
         if pair_image_work <= pair_image_limit:
-            return _accumulate_sparse_batch(velocities_init, receivers, senders, flat_mask)
+            return _accumulate_sparse_batch(
+                velocities_init, receivers, senders, flat_mask, dense_rows)
 
         chunk_size = max(1, pair_image_limit // max(n_images, 1))
         n_chunks = (capacity + chunk_size - 1) // chunk_size
@@ -284,7 +302,7 @@ def _build_mr_core_lattice(
         def _scan_body(velocities, chunk):
             receivers_chunk, senders_chunk, mask_chunk = chunk
             velocities = _accumulate_sparse_batch(
-                velocities, receivers_chunk, senders_chunk, mask_chunk
+                velocities, receivers_chunk, senders_chunk, mask_chunk, None
             )
             return velocities, None
 
@@ -362,6 +380,7 @@ def _build_mr_core_min_image(
             receivers = jnp.repeat(idx_i, max_neighbors)
             senders = neighbor_idx_masked.ravel()
             flat_mask = neighbor_mask.ravel()
+            dense_rows = (N, max_neighbors)
         else:
             # Sparse / OrderedSparse: neighbor_idx shape (2, capacity)
             if neighbor_idx.ndim == 1:
@@ -374,6 +393,7 @@ def _build_mr_core_min_image(
             receivers = jnp.where(neighbor_mask, neighbor_idx[0], 0)
             senders = jnp.where(neighbor_mask, neighbor_idx[1], 0)
             flat_mask = neighbor_mask
+            dense_rows = None
 
         # --- Shared accumulation (min-image kernel) ---
         delta_frac = _wrapped_frac_delta(positions_frac[senders] - positions_frac[receivers])
@@ -388,7 +408,7 @@ def _build_mr_core_min_image(
         contrib_i = pair_contrib(
             rij, r2, mask_pairs, forces_senders,
             prefactor=prefactor, pair_eps2=pair_eps2)
-        velocities = velocities + ops.segment_sum(contrib_i, receivers, N)
+        velocities = velocities + _sum_by_receiver(contrib_i, receivers, N, dense_rows)
 
         if include_ordered_backflow:
             forces_receivers = forces[receivers]
