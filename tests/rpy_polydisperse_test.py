@@ -8,6 +8,7 @@ import jax.numpy as jnp
 
 from jax_md import partition, simulate, space
 from jax_md.hydro import rpy, rpy_real, rpy_wave
+from jax_md.hydro.rpy_wave_det_helpers import _stencil_1d
 from jax_md.hydro.rpy_real_det_helpers import (
     polydisperse_real_fg,
     polydisperse_real_self,
@@ -23,8 +24,65 @@ def _dtype():
   return jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
 
 
+@pytest.mark.parametrize('support', [1, 2, 7, 8, 9])
+def test_stencil_selects_nearest_periodic_nodes(support):
+  grid = 32
+  # Include both sides of half-node transitions and periodic boundaries.
+  coordinates = jnp.asarray(
+      [-0.1, 0.0, 0.1, 0.49, 0.51, 0.9, 31.49, 31.51, 31.9, 32.1],
+      dtype=_dtype()) / grid
+  indices, offsets = jax.jit(jax.vmap(
+      lambda t: _stencil_1d(t, grid, support)))(coordinates)
+  distances = (np.asarray(coordinates)[:, None]
+               - np.arange(grid)[None, :] / grid + 0.5) % 1.0 - 0.5
+  nearest = np.argsort(np.abs(distances), axis=1)[:, :support]
+  # Either node is valid when distances tie at the edge of the support.
+  np.testing.assert_allclose(
+      np.sort(np.abs(np.take_along_axis(distances, indices, axis=1)), axis=1),
+      np.sort(np.abs(np.take_along_axis(distances, nearest, axis=1)), axis=1),
+      atol=1e-7)
+  np.testing.assert_allclose(
+      offsets, np.take_along_axis(distances, indices, axis=1), atol=1e-7)
 
 
+@pytest.mark.parametrize('support', [8, 9])
+@pytest.mark.parametrize('polydisperse', [False, True])
+def test_wave_accuracy_under_subgrid_translations(support, polydisperse):
+  grid, length, xi, eta = 32, 12.0, 0.7, 1.3
+  rng = np.random.default_rng(23)
+  positions = rng.uniform(size=(8, 3))
+  forces = rng.normal(size=(8, 3))
+  forces -= forces.mean(axis=0)
+  labels = np.arange(8) % 2
+  radii = np.where(labels == 1, 1.5, 1.0) if polydisperse else np.ones(8)
+
+  # Independent Fourier sum over exactly the FFT modes, without a window.
+  axis = np.fft.fftfreq(grid, 1 / grid)
+  q = np.stack(np.meshgrid(axis, axis, axis, indexing='ij'), -1).reshape(-1, 3)
+  q = q[np.any(q != 0, axis=1)]
+  k = 2 * np.pi * q / length
+  k2 = np.sum(k * k, axis=1)
+  shape = (np.exp(2j * np.pi * (q @ positions.T))
+           * np.sinc(np.sqrt(k2)[:, None] * radii[None, :] / np.pi))
+  force_q = shape.conj() @ forces
+  projected = force_q - k * np.sum(k * force_q, axis=1)[:, None] / k2[:, None]
+  z = k2 / (4 * xi * xi)
+  weight = (1 + z) * np.exp(-z) / (eta * length**3 * k2)
+  reference = np.real(shape.T @ (weight[:, None] * projected))
+
+  state = rpy_wave.build_Mw_state(
+      jnp.eye(3, dtype=_dtype()) * length, 1.0, xi, eta,
+      grid, grid, grid, support,
+      species=jnp.asarray(labels) if polydisperse else None,
+      species_radii=jnp.asarray([1.0, 1.5], dtype=_dtype())
+      if polydisperse else None)
+  apply = jax.jit(rpy_wave.build_Mw_apply(state))
+  for shift in [0.0, 0.25, 0.5, 0.75, 1.0]:
+    translated = (positions + shift * np.asarray([1.0, -1.0, 0.7]) / grid) % 1
+    velocity = apply(jnp.asarray(translated, dtype=_dtype()),
+                     jnp.asarray(forces, dtype=_dtype()))
+    relative_error = np.linalg.norm(velocity - reference) / np.linalg.norm(reference)
+    assert relative_error < 5e-5, (shift, relative_error)
 
 
 @pytest.mark.skipif(not jax.config.jax_enable_x64,
@@ -541,8 +599,36 @@ def test_ordered_sparse_real_space_includes_self_images(radii, delta_cut):
       assert np.linalg.norm(expected - isolated) > 1e-5
 
 
+@pytest.mark.parametrize('grid', [dict(Mx=16, My=8, Mz=8),
+                                dict(Mgrid=8, My=16), dict(Mgrid=8, Mz=16)])
+@pytest.mark.parametrize('theta', [None, 0.1])
+def test_non_cubic_fft_grids_are_rejected(grid, theta):
+  box = jnp.eye(3, dtype=_dtype()) * 12.0
+  space_fns = space.periodic_general(box, fractional_coordinates=True)
+  for a, extra in ((1.0, {}), ([1.0, 1.5], {}),
+                   (1.0, dict(use_stresslet=True))):
+    with pytest.raises(ValueError, match='cubic FFT grid'):
+      rpy.build_rpy_mobility(
+          space_fns, a=a, xi=0.7, eta=1.0, P=4, theta=theta, **grid, **extra)
+  dims = [grid.get(axis, grid.get('Mgrid')) for axis in ('Mx', 'My', 'Mz')]
+  with pytest.raises(ValueError, match='cubic FFT grid'):
+    rpy_wave.build_Mw_state(box, 1.0, 0.7, 1.0, *dims, 4, theta=theta)
 
 
+@pytest.mark.parametrize('polydisperse', [False, True])
+def test_cubic_fft_grid_accepts_non_cubic_physical_box(polydisperse):
+  box = jnp.asarray([[14.0, 1.5, 0.0], [0.0, 12.0, 0.0], [0.0, 0.0, 10.0]],
+                    dtype=_dtype())
+  positions = jnp.asarray([[0.2, 0.3, 0.4], [0.6, 0.5, 0.7]], dtype=_dtype())
+  forces = jnp.asarray([[1.0, 0.2, 0.0], [-1.0, -0.2, 0.0]], dtype=_dtype())
+  init_fn, apply_fn = rpy.build_rpy_mobility(
+      space.periodic_general(box, fractional_coordinates=True),
+      a=[1.0, 1.5] if polydisperse else 1.0, xi=0.7, eta=1.0,
+      Mx=8, My=8, Mz=8, P=4, rcut=4.0, include_brownian=False)
+  state = init_fn(positions, **(dict(species=[0, 1]) if polydisperse else {}))
+  velocity, _ = jax.jit(apply_fn)(state, positions, forces)
+  assert np.all(np.isfinite(np.asarray(velocity)))
+  np.testing.assert_allclose(state.wave.params.A, box)
 
 
 def test_polydisperse_brownian_path_is_finite():

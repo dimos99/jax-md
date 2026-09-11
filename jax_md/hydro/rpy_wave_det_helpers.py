@@ -32,6 +32,16 @@ def positions_to_fractional(positions, A, fractional_coordinates: bool):
 # ----------------------------
 # FFT mode grid and k-vectors
 # ----------------------------
+def _validate_cubic_grid(Mx: int, My: int, Mz: int) -> None:
+    """Reject FFT dimensions unsupported by the scalar Gaussian window."""
+    if not (Mx == My == Mz):
+        raise ValueError(
+            'RPY requires a cubic FFT grid (Mx == My == Mz); '
+            f'got Mx={Mx}, My={My}, Mz={Mz}. The current Gaussian window '
+            'does not support unequal FFT dimensions. Use Mgrid or equal '
+            'Mx/My/Mz; the physical box may still be rectangular or sheared.')
+
+
 def q_grid(Mx: int, My: int, Mz: int) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Generate 3D FFT mode indices grid in fractional coordinates."""
     qx = jnp.fft.fftfreq(Mx, d=1.0/Mx)
@@ -150,8 +160,11 @@ def _stencil_1d(t_scalar, M, P):
     """
     dt = 1.0 / M
     u = (t_scalar / dt) % M
-    i0 = jnp.floor(u).astype(int)
-    offs = jnp.arange(-(P // 2), -(P // 2) + P)
+    # Select the nearest P nodes: even supports straddle floor(u), while
+    # odd supports are centered on the nearest node (ties go to the right).
+    i0 = jnp.floor(u + (0.5 if P % 2 else 0.0)).astype(int)
+    start = -(P // 2) + (0 if P % 2 else 1)
+    offs = jnp.arange(start, start + P)
     idx = (i0 + offs) % M
     du = (u - (i0 + offs)) * dt
     du = (du + 0.5) % 1.0 - 0.5

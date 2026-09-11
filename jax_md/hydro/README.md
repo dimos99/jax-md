@@ -135,6 +135,11 @@ velocities, noise, state, info = apply_fn(
 
 `xi` must be positive; values with `xi * a ≈ 0.5` are a good starting point.
 
+FFT grids currently require `Mx == My == Mz`; use `Mgrid` to set all three.
+Unequal FFT dimensions raise an error because the Gaussian window does not
+yet support them accurately. Rectangular and sheared physical boxes remain
+supported with a cubic FFT grid.
+
 ### Discrete polydisperse UF mobility
 
 The force-to-translation and Brownian paths accept a table of exact radii in
@@ -218,6 +223,15 @@ surface gap the estimator solved for; it is `None` for a scalar radius, where
 Fiore's bound is an absolute cutoff with no surface-gap counterpart.
 
 Existing monodisperse calls continue to use a scalar `a=...` unchanged.
+For remapped shear, pass `shear_remap=True`, `shear_vector_schedule=...`,
+and `shear_planes=("xy",)` to the estimator for simple xy shear. Declare
+every plane that can become nonzero, including during oscillatory motion.
+The estimator bounds each declared strain over [-0.5, 0.5]; it does not
+infer activity by sampling the schedule. Omitting `shear_planes` with a
+remapped schedule conservatively enables all supported planes and may
+increase interpolation support. Without a schedule, the undeformed bound
+is used. An empty tuple explicitly declares no active planes.
+
 Validate the real-space kernel in float64; cancellation makes very small
 unequal-particle separations less accurate in float32.
 

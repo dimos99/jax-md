@@ -266,3 +266,43 @@ def test_auto_estimation_requires_tolerance():
   except ValueError:
     raised = True
   assert raised
+
+
+def test_explicit_grid_is_not_overridden_by_estimated_theta():
+  """A `None` theta must defer to `choose_theta` on the grid actually in use.
+
+  Regression: `theta` was treated as an unset parameter, so a fully explicit
+  call still ran the estimator, which then injected `choose_theta(est.P,
+  est.xi, est.M)` -- the window width for the estimator's *own* grid -- into
+  the caller's forced `P`/`Mgrid`. That silently desynchronised the wrapper
+  from the bare stepper (~5e-6 per step) and used the wrong window width.
+  """
+  from jax_md.simulate import _resolve_constrained_ewald_params
+  from jax_md.hydro.rpy_wave import choose_theta
+
+  box = jnp.eye(3, dtype=_dtype()) * _LENGTH
+  space_fns = space.periodic_general(box, fractional_coordinates=True)
+  resolve = lambda **kw: _resolve_constrained_ewald_params(
+      space_fns=space_fns, a=_A, t0=0.0, tol=1e-3, n_particles=None,
+      phi=None, **kw)
+
+  # Fully explicit apart from theta: nothing is estimated, theta stays None.
+  explicit = dict(xi=_XI, rcut=_RCUT, P=_PSUP, Mgrid=_MGRID, lattice_extent=1)
+  out = resolve(theta=None, **explicit)
+  assert out == (_XI, _RCUT, _PSUP, _MGRID, None, 1)
+
+  # A pinned grid never inherits the estimate's theta, even when the estimator
+  # does run (here `lattice_extent` is unset, so it does).
+  out = resolve(theta=None, xi=_XI, rcut=_RCUT, P=_PSUP, Mgrid=_MGRID,
+                lattice_extent=None)
+  assert out[4] is None, 'estimated theta leaked onto a caller-pinned grid'
+
+  # With the grid left to the estimator, its theta is self-consistent and used.
+  xi_a, _, P_a, M_a, theta_a, _ = resolve(
+      theta=None, xi=None, rcut=None, P=None, Mgrid=None, lattice_extent=None)
+  assert theta_a is not None
+  np.testing.assert_allclose(
+      theta_a, float(choose_theta(P_a, xi_a, float(M_a))), rtol=1e-12)
+
+  # An explicit theta is always honoured.
+  assert resolve(theta=0.25, **explicit)[4] == 0.25

@@ -19,6 +19,67 @@ def _box(length: float):
   return jnp.eye(3, dtype=_dtype()) * _dtype()(length)
 
 
+@pytest.mark.parametrize('radius', [1.0, [1.0, 1.5]])
+def test_remapped_estimator_bounds_oscillatory_shear(radius):
+  def estimate(**kwargs):
+    return rpy.estimate_rpy_params(
+        1e-4, _box(12.0), radius, 8, 0.03, xi_override=0.7,
+        notes=True, **kwargs)
+
+  # Zero at the old sample times, but nonzero between them.
+  schedule = lambda t: (0.49 * math.sin(2 * math.pi * t), 0.0, 0.0)
+  common = dict(shear_vector_schedule=schedule, shear_remap=True,
+                shear_t_bounds=(0.0, 1.0))
+  undeformed = estimate()
+  declared = estimate(**common, shear_planes=('xy',))
+  fallback = estimate(**common)
+  all_planes = estimate(**common, shear_planes=('xy', 'xz', 'yz'))
+  inactive = estimate(shear_vector_schedule=lambda t: (0.0, 0.0, 0.0),
+                      shear_remap=True, shear_planes=())
+  expected_lambda = (2.25 + 0.5 * math.sqrt(4.25)) / 2
+  assert declared.diagnostics.quadrature_lambda_max == pytest.approx(expected_lambda)
+  assert declared.P > undeformed.P
+  assert inactive.P == undeformed.P
+  assert fallback.P == all_planes.P
+  assert fallback.diagnostics.quadrature_lambda_max >= expected_lambda
+  assert declared.diagnostics.eps_q_est <= 1e-4 / 3
+  assert fallback.diagnostics.eps_q_est <= 1e-4 / 3
+
+  # Bound actual intermediate deformations, including simultaneous planes.
+  for t in np.linspace(0.0, 1.0, 41):
+    gamma = schedule(t)[0]
+    for estimate_result, strains in [
+        (declared, (gamma, 0.0, 0.0)),
+        (fallback, (gamma, 0.5 * math.cos(2 * math.pi * t), -gamma))]:
+      deformation = np.eye(3)
+      deformation[0, 1], deformation[0, 2], deformation[1, 2] = strains
+      actual = np.linalg.norm(deformation, ord=2)**2
+      assert actual <= estimate_result.diagnostics.quadrature_lambda_max + 1e-6
+
+
+@pytest.mark.parametrize('planes,dim,remap,has_schedule', [
+    (('xz',), 2, True, True), (('invalid',), 3, True, True),
+    (('xy', 'xy'), 3, True, True), ('xy', 3, True, True),
+    (('xy',), 3, False, True), (('xy',), 3, True, False)])
+def test_estimator_rejects_invalid_shear_planes(planes, dim, remap, has_schedule):
+  with pytest.raises(ValueError, match='shear_planes'):
+    rpy.estimate_rpy_params(
+        1e-4, jnp.eye(dim, dtype=_dtype()) * 12, 1.0, 8, 0.03,
+        shear_planes=planes, shear_remap=remap,
+        shear_vector_schedule=(lambda t: (t, 0.0, 0.0)) if has_schedule else None)
+
+
+def test_remapped_2d_estimator_defaults_to_xy_plane():
+  args = (1e-4, jnp.eye(2, dtype=_dtype()) * 12, 1.0, 8, 0.03)
+  kwargs = dict(shear_vector_schedule=lambda t: (t, 0.0, 0.0),
+                shear_remap=True, notes=True)
+  fallback = rpy.estimate_rpy_params(*args, **kwargs)
+  declared = rpy.estimate_rpy_params(*args, **kwargs, shear_planes=('xy',))
+  assert fallback.P == declared.P
+  assert (fallback.diagnostics.quadrature_lambda_max
+          == declared.diagnostics.quadrature_lambda_max)
+
+
 def _sample_mobility_block(apply_fn, state, positions_frac, i: int, j: int):
   dense = rtu._dense_matrix_from_apply(apply_fn, state, positions_frac)
   return dense[3 * i:3 * i + 3, 3 * j:3 * j + 3], dense

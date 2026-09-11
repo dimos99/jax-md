@@ -2123,14 +2123,21 @@ def _resolve_constrained_ewald_params(
            Optional[float], Optional[int]]:
   """Fill any unset Ewald parameters from `estimate_rpy_params`.
 
-  When `tol` is set and at least one of `{xi, rcut, P, Mgrid, theta,
+  When `tol` is set and at least one of `{xi, rcut, P, Mgrid,
   lattice_extent}` is `None`, the Fiore (2017) estimator is run and fills the
   unset parameters; explicitly supplied values are always preserved (an
   explicit `xi` is forwarded as `xi_override`). With `tol=None` the caller is
   fully explicit: parameters pass through unchanged, but then `xi` is required.
+
+  `theta` is deliberately *not* part of that set. A `None` theta is not an
+  unset parameter: it is the documented request for `choose_theta` to derive
+  the window width from the grid actually in use. Treating it as unset both
+  fired the estimator on otherwise fully-explicit calls and injected a theta
+  computed for the estimator's own `(P, M)` into a caller-forced grid, which
+  is the wrong window width for that grid. The estimate's theta is therefore
+  adopted only when the estimate also supplied both `P` and `Mgrid`.
   """
-  unset = any(p is None
-              for p in (xi, rcut, P, Mgrid, theta, lattice_extent))
+  unset = any(p is None for p in (xi, rcut, P, Mgrid, lattice_extent))
   if not unset:
     return xi, rcut, P, Mgrid, theta, lattice_extent
   if tol is None:
@@ -2167,11 +2174,24 @@ def _resolve_constrained_ewald_params(
       rcut if rcut is not None else float(est.rcut),
       P if P is not None else int(est.P),
       Mgrid if Mgrid is not None else int(est.M),
-      theta if theta is not None else float(est.theta),
+      _resolve_estimated_theta(theta, P, Mgrid, est),
       lattice_extent if lattice_extent is not None else int(est.lattice_extent),
   )
 
 
+def _resolve_estimated_theta(theta, P, Mgrid, est):
+  """Adopt the estimate's theta only when the estimate owns the grid.
+
+  `est.theta` is `choose_theta(est.P, est.xi, est.M)`. If the caller pinned
+  `P` or `Mgrid`, that window width belongs to a different grid, so returning
+  `None` is correct: the mobility then derives theta from the grid it is
+  actually building.
+  """
+  if theta is not None:
+    return float(theta)
+  if P is not None or Mgrid is not None:
+    return None
+  return float(est.theta)
 
 
 def _build_constrained_brownian_stepper(

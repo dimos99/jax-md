@@ -65,6 +65,7 @@ from jax_md.hydro.rpy_moments import (
 from jax_md.hydro.rpy_constrained import make_constrained_solver
 from jax_md.hydro.rpy_real_det_dipole import build_Mr_grand_apply, mr_grand_matvec
 from jax_md.hydro.rpy_wave_det_dipole import build_Mw_grand_state
+from jax_md.hydro.rpy_wave_det_helpers import _validate_cubic_grid
 from jax_md.hydro.rpy_wave_stoch import (
     _hermitian_gaussian_modes,
     grand_readout_noise_modes,
@@ -318,6 +319,7 @@ def _max_quadrature_lambda_from_shear(
     *,
     shear_t_bounds: Optional[Tuple[float, float]],
     shear_remap: bool,
+    shear_planes: Optional[Sequence[str]] = None,
 ) -> float:
   """Compute exact quadrature deformation penalty from shear schedule assumptions."""
   n_planes = _shear_plane_count(dim)
@@ -326,19 +328,12 @@ def _max_quadrature_lambda_from_shear(
     return _as_shear_vector(shear_schedule(float(t)), dim, label=label)
 
   if shear_remap:
-    if shear_t_bounds is not None:
-      t0, t1 = float(shear_t_bounds[0]), float(shear_t_bounds[1])
-      sample_times = (t0, 0.5 * (t0 + t1), t1)
-    else:
-      sample_times = (0.0, 0.5, 1.0)
-    component_max = [0.0] * n_planes
-    for t in sample_times:
-      gamma = gamma_at(t, f"shear_schedule({t})")
-      for idx in range(n_planes):
-        component_max[idx] = max(component_max[idx], abs(float(gamma[idx])))
-    active_components = tuple(i for i, vmax in enumerate(component_max) if vmax > 1e-12)
-    if not active_components:
-      return 1.0
+    # Sampling cannot establish that a callable is identically zero on a
+    # plane. Use declared activity, or conservatively bound every plane.
+    plane_names = ('xy', 'xz', 'yz')[:n_planes]
+    active_components = tuple(
+        i for i, name in enumerate(plane_names)
+        if shear_planes is None or name in shear_planes)
 
     lambda_max = 1.0
     for signs in itertools.product((-0.5, 0.5), repeat=len(active_components)):
@@ -693,6 +688,7 @@ def estimate_rpy_params(tol: float,
                         shear_vector_schedule: Optional[ShearVectorSchedule] = None,
                         shear_t_bounds: Optional[Tuple[float, float]] = None,
                         shear_remap: bool = False,
+                        shear_planes: Optional[Sequence[str]] = None,
                         quadrature_safety_nodes: int = 1,
                         notes: bool = False) -> RpyParameterEstimate:
   """Fiore (2017) parameter estimator for split-Ewald RPY.
@@ -709,6 +705,14 @@ def estimate_rpy_params(tol: float,
   (optionally population-weighted) cubic-mean radius is used. The minimum
   radius controls the conservative wave-space error bound, while the maximum
   controls the global real-space neighbor cutoff.
+
+  With a shear schedule and ``shear_remap=True``, ``shear_planes`` declares
+  all planes that can be nonzero (e.g. ``('xy',)``). Each is bounded over
+  remapped strains [-0.5, 0.5], independently of the schedule's time dependence.
+  Omission conservatively enables every plane supported by the box dimension.
+  An empty tuple declares no shear. The caller must ensure undeclared planes
+  remain zero. This option requires a schedule and remapping; without a
+  schedule, the undeformed bound is used.
 
   Returns:
     RpyParameterEstimate with xi/P/M/rcut/kcut/theta/m and lattice extent.
@@ -750,6 +754,17 @@ def estimate_rpy_params(tol: float,
       error_split,
   )
   L_max, L_mean, sigma_min, safe_sigma = _compute_box_scales(A)
+  if shear_planes is not None:
+    if shear_vector_schedule is None or not shear_remap:
+      raise ValueError('shear_planes requires a shear schedule and shear_remap=True.')
+    allowed_planes = ('xy',) if dim == 2 else ('xy', 'xz', 'yz')
+    if isinstance(shear_planes, str):
+      raise ValueError("shear_planes must be a sequence of plane names, e.g. ('xy',).")
+    shear_planes = tuple(shear_planes)
+    if any(plane not in allowed_planes for plane in shear_planes):
+      raise ValueError(f'shear_planes must contain only {allowed_planes} for dim={dim}.')
+    if len(set(shear_planes)) != len(shear_planes):
+      raise ValueError('shear_planes must not contain duplicates.')
   xi = _compute_xi_candidate(
       xi_override=xi_override,
       a=tuning_radius,
@@ -763,6 +778,8 @@ def estimate_rpy_params(tol: float,
   eps_r, eps_w, eps_q = _compute_error_targets(tol, split)
 
   delta_cut = math.sqrt(math.log(1.0 / eps_r)) / xi
+  # TODO: Validate a tighter radius-dependent cutoff estimate: the scalar
+  # cutoff can miss the error target, while adding 2*a can over-resolve it.
   rcut = 2.0 * max_radius + delta_cut if species_mode else delta_cut
   lattice_extent = int(math.ceil(2.0 * rcut / safe_sigma))
 
@@ -774,6 +791,7 @@ def estimate_rpy_params(tol: float,
         dim,
         shear_t_bounds=shear_t_bounds,
         shear_remap=shear_remap,
+        shear_planes=shear_planes,
     )
 
   P, m, eps_q_est = _select_P_and_m(
@@ -897,7 +915,9 @@ def _resolve_wave_grid(
   if Mx_ is None or My_ is None or Mz_ is None:
     raise ValueError('Specify Mgrid or Mx/My/Mz to size the wave-space grid.')
   P_ = 16 if P is None else int(P)
-  return int(Mx_), int(My_), int(Mz_), P_
+  Mx_, My_, Mz_ = int(Mx_), int(My_), int(Mz_)
+  _validate_cubic_grid(Mx_, My_, Mz_)
+  return Mx_, My_, Mz_, P_
 
 
 def _resolve_preconditioner(

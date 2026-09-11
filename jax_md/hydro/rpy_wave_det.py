@@ -39,6 +39,7 @@ from jax_md import dataclasses
 from jax_md.hydro.rpy_wave_det_helpers import (
     REAL_DTYPE,
     COMPLEX_DTYPE,
+    _validate_cubic_grid,
     make_reciprocal,
     positions_to_fractional,
     q_grid,
@@ -236,7 +237,8 @@ def build_wave_modes(A,
     eta : float
         Fluid viscosity.
     Mx, My, Mz : int
-        Grid dimensions along each axis.
+        Grid dimensions along each axis; require Mx == My == Mz. The
+        physical box may still be rectangular or sheared.
     P_support : int
         Gaussian stencil support size.
     theta : float, optional
@@ -300,6 +302,7 @@ def build_wave_modes(A,
     Mx, My, Mz, P_support = int(Mx), int(My), int(Mz), int(P_support)
     if Mx <= 0 or My <= 0 or Mz <= 0:
         raise ValueError(f"Grid sizes must be positive; got Mx={Mx}, My={My}, Mz={Mz}.")
+    _validate_cubic_grid(Mx, My, Mz)
     if P_support <= 0:
         raise ValueError(f"P_support must be positive; got P_support={P_support}.")
     min_M = min(Mx, My, Mz)
