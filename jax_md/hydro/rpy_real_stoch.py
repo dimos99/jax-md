@@ -207,7 +207,17 @@ def lanczos_sqrt_mv(matvec: Callable[[object, jnp.ndarray], jnp.ndarray],
                     lambda _: jnp.asarray(jnp.inf, dtype=REAL_DTYPE),
                     operand=None,
                 )
-                converged = jnp.logical_and(it_count_new > 1, rel_change_new <= tol_arr)
+                # Lanczos breakdown (beta ~ 0) means the Krylov space is
+                # M-invariant, so the projection *is* sqrt(M) v exactly. That
+                # is exact termination, not a failure to converge -- report it
+                # as converged rather than leaving rel_change at its initial
+                # inf, which the host-side tolerance check reads as failure.
+                rel_change_new = jnp.where(
+                    nonzero, rel_change_new,
+                    jnp.zeros_like(rel_change_new))
+                converged = jnp.logical_or(
+                    jnp.logical_not(nonzero),
+                    jnp.logical_and(it_count_new > 1, rel_change_new <= tol_arr))
                 done_new = jnp.logical_or(jnp.logical_not(nonzero), converged)
                 return (
                     q_curr_s,
@@ -316,27 +326,31 @@ def sample_mr_sqrt_precond(key: jax.Array,
         ``return_info`` is True, returns ``(sample, rel_change, iters_used, converged)``.
     """
     positions = jnp.asarray(positions, dtype=REAL_DTYPE)
+    use_state_diagonal = precond is None and state.jacobi_diagonal is not None
     precond = _IDENTITY_PRECONDITIONER if precond is None else precond
+    state_diagonal = state.jacobi_diagonal
 
     noise = jax.random.normal(key, shape=positions.shape, dtype=REAL_DTYPE)
 
     def mv(mv_params, x):
-        st, pos, pc = mv_params
-        x_phys = pc.apply_T(x)
+        st, pos, pc, diag = mv_params
+        x_phys = diag * x if use_state_diagonal else pc.apply_T(x)
         m_x = mr_matvec(st, pos, x_phys)
-        return pc.apply(m_x)
+        return diag * m_x if use_state_diagonal else pc.apply(m_x)
 
-    mv_params = (state, positions, precond)
+    mv_params = (state, positions, precond, state_diagonal)
     lanczos_out = lanczos_sqrt_mv(
         mv, mv_params, noise, iters=iters, tol=tol, return_info=return_info)
 
     if return_info:
         precond_sample, rel_change, iters_used, converged = lanczos_out
-        sample = precond.solve(precond_sample)
+        sample = (precond_sample / state_diagonal if use_state_diagonal
+                  else precond.solve(precond_sample))
         return sample, rel_change, iters_used, converged
 
     precond_sample = lanczos_out
-    return precond.solve(precond_sample)
+    return (precond_sample / state_diagonal if use_state_diagonal
+            else precond.solve(precond_sample))
 
 
 @partial(jax.jit, static_argnames=('iters', 'tol', 'return_info'))

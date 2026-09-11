@@ -1,10 +1,9 @@
 """Real-space RPY mobility (M^r) with closed-form kernels.
 
-Computes pair mobility blocks using F1, F2 coefficients for monodisperse
-spheres of radius a with Ewald splitting parameter ξ:
-
-    M^r_ij = (1/(6πηa)) [F1(I - r̂⊗r̂) + F2 r̂⊗r̂]
-    M^r_ii = (1/(6πηa)) f_self(a, ξ)
+The production force-only operator uses dimensional unequal-radius transverse
+and longitudinal scalars assembled from one spherical-shell master function.
+The legacy ``F1F2_closed_form`` and ``Mr_pair_block`` helpers remain available
+for monodisperse compatibility and regression tests.
 
 Periodic images are summed over a lattice hypercube L ∈ {-N,…,N}^d with
 N ≥ ⌈2·r_cut / σ_min(Box)⌉, and pair-level masking enforces |r_ij + L| < r_cut.
@@ -30,6 +29,9 @@ from jax_md.hydro.rpy_real_det_helpers import (
     PAIR_EPS_FRACTION_OF_DIAMETER,
     F1F2_closed_form,
     Mr_self,
+    polydisperse_real_fg,
+    polydisperse_real_self,
+    free_space_polydisperse_fg,
     current_box_matrix,
     canonicalize_box_matrix,
 )
@@ -70,6 +72,8 @@ class RealSpaceState:
     lattice_indices: jnp.ndarray
     zero_image_index: int
     box_matrix: jnp.ndarray
+    radii: Optional[jnp.ndarray] = None
+    jacobi_diagonal: Optional[jnp.ndarray] = None
     fractional_coordinates: bool = dataclasses.field(default=True, metadata={'static': True})
     core_fn: Optional[Callable] = dataclasses.field(default=None, metadata={'static': True})
 
@@ -123,35 +127,36 @@ def Mr_pair_block(r_vec, a, xi, eta):
     return jnp.where(tiny_pair, isotropic, anisotropic)
 
 
-def _build_pair_contrib_fn(a: float, xi: float, eta: float):
-    """Build shared pairwise mobility-force contraction helpers."""
-    self_factor = Mr_self(a, xi)
-    pair_eps2_scalar = float(((2.0 * a) * PAIR_EPS_FRACTION_OF_DIAMETER) ** 2)
-    prefactor_scalar = 1.0 / (6.0 * np.pi * eta * a)
+def _build_pair_contrib_fn(xi: float, eta: float):
+    """Build dimensional polydisperse pairwise contraction helpers."""
 
-    def pair_contrib(rij, r2, mask, forces, *, prefactor, pair_eps2):
-        """Fused mobility·force contraction for arbitrary neighbor shapes."""
-        safe_r = jnp.where(
-            mask,
-            jnp.sqrt(jnp.maximum(r2, pair_eps2)),
-            jnp.ones_like(r2, dtype=rij.dtype))
+    def pair_contrib(rij, r2, mask, forces, a_i, a_j):
+        """Fused mobility·force contraction for arbitrary neighbor shapes.
+
+        ``a_i`` / ``a_j`` are never masked: padded edges still index a real
+        particle, so the radii are always positive and finite. Leaving them
+        unmasked also keeps the radius-only quantities (``pair_eps2`` and the
+        isotropic limit) at the radii’s own shape, so the lattice kernel
+        evaluates them once per edge instead of once per periodic image.
+        """
+        pair_eps = (a_i + a_j) * PAIR_EPS_FRACTION_OF_DIAMETER
+        pair_eps2 = pair_eps * pair_eps
+        safe_r = jnp.where(mask, jnp.sqrt(jnp.maximum(r2, pair_eps2)), 1.0)
         rhat = jnp.where(mask[..., None], rij / safe_r[..., None], 0.0)
 
-        F1, F2 = F1F2_closed_form(safe_r, a, xi)
-        F1 = jnp.where(mask, F1, 0.0)
-        F2 = jnp.where(mask, F2, 0.0)
+        F, G = polydisperse_real_fg(safe_r, a_i, a_j, xi, eta)
+        F = jnp.where(mask, F, 0.0)
+        G = jnp.where(mask, G, 0.0)
 
         rhat_dot_f = jnp.einsum("...i,...i->...", rhat, forces)
-        anisotropic = prefactor * (
-            F1[..., None] * forces +
-            (F2 - F1)[..., None] * rhat_dot_f[..., None] * rhat
-        )
-        F_iso = (2.0 * F1 + F2) / 3.0
-        isotropic = prefactor * F_iso[..., None] * forces
+        anisotropic = (F[..., None] * forces +
+                       (G - F)[..., None] * rhat_dot_f[..., None] * rhat)
+        F_iso = polydisperse_real_self(a_i, a_j, xi, eta)
+        isotropic = F_iso[..., None] * forces
         tiny_pairs = mask & (r2 <= pair_eps2)
         return jnp.where(tiny_pairs[..., None], isotropic, anisotropic)
 
-    return self_factor, pair_eps2_scalar, prefactor_scalar, pair_contrib
+    return pair_contrib
 
 
 def _sum_by_receiver(contrib, receivers, N, dense_rows):
@@ -168,15 +173,15 @@ def _sum_by_receiver(contrib, receivers, N, dense_rows):
 
 
 def _build_mr_core_lattice(
-    a: float,
     xi: float,
     eta: float,
     rcut2: float,
     neighbor_format: partition.NeighborListFormat,
     fractional_coordinates: bool,
+    delta_cut: Optional[float] = None,
 ) -> Callable[..., jnp.ndarray]:
     """Build the original lattice-image real-space kernel."""
-    self_factor, pair_eps2_scalar, prefactor_scalar, pair_contrib = _build_pair_contrib_fn(a, xi, eta)
+    pair_contrib = _build_pair_contrib_fn(xi, eta)
     include_ordered_backflow = neighbor_format is partition.NeighborListFormat.OrderedSparse
     uses_sparse = partition.is_sparse(neighbor_format)
 
@@ -189,6 +194,7 @@ def _build_mr_core_lattice(
         box_matrix: jnp.ndarray,
         lattice_indices: jnp.ndarray,
         zero_image_index: int,
+        radii: jnp.ndarray,
     ) -> jnp.ndarray:
         positions = jnp.asarray(positions)
         forces = jnp.asarray(forces)
@@ -197,6 +203,7 @@ def _build_mr_core_lattice(
         box_matrix = jnp.asarray(box_matrix)
         lattice_indices = jnp.asarray(lattice_indices, dtype=jnp.int32)
         zero_image_index = jnp.int32(zero_image_index)
+        radii = jnp.asarray(radii, dtype=REAL_DTYPE)
 
         x_real = _positions_to_real(positions, box_matrix, fractional_coordinates)
         lattice_vecs = lattice_indices @ box_matrix.T
@@ -204,12 +211,32 @@ def _build_mr_core_lattice(
         n_images = lattice_vecs.shape[0]
 
         dtype = x_real.dtype
-        prefactor = jnp.asarray(prefactor_scalar, dtype=dtype)
-        self_term = prefactor * jnp.asarray(self_factor, dtype=dtype)
-        pair_eps2 = jnp.asarray(pair_eps2_scalar, dtype=dtype)
+        self_term = polydisperse_real_self(radii, radii, xi, eta)
 
         if n_images == 0:
-            return self_term * forces
+            return self_term[:, None] * forces
+
+        zero_mask = (jnp.arange(n_images, dtype=jnp.int32) == zero_image_index)[None, :]
+        lattice = lattice_vecs[None, :, :]
+        velocities_init = self_term[:, None] * forces
+        if include_ordered_backflow:
+            # OrderedSparse contains only i < j edges. Add each particle's
+            # nonzero periodic images separately, including when no pair edges
+            # exist (e.g. a single particle in the box).
+            r2_self = jnp.sum(lattice * lattice, axis=-1)
+            mask_self = (~zero_mask) & (r2_self < rcut2)
+            if delta_cut is not None:
+                self_cut = 2.0 * radii[:, None] + jnp.asarray(delta_cut, dtype=dtype)
+                mask_self = mask_self & (r2_self < self_cut * self_cut)
+
+            def self_images(_):
+                return pair_contrib(
+                    lattice, r2_self, mask_self, forces[:, None, :],
+                    radii[:, None], radii[:, None]).sum(axis=1)
+
+            velocities_init = velocities_init + jax.lax.cond(
+                jnp.any(mask_self), self_images,
+                lambda _: jnp.zeros_like(velocities_init), operand=None)
 
         # --- Normalise all formats to a flat (capacity,) edge list ---
         if not uses_sparse:
@@ -220,7 +247,7 @@ def _build_mr_core_lattice(
                 neighbor_mask = neighbor_mask[:, None]
             max_neighbors = neighbor_idx.shape[1]
             if max_neighbors == 0:
-                return self_term * forces
+                return velocities_init
             neighbor_idx_masked = jnp.where(neighbor_mask, neighbor_idx, 0)
             idx_i = jnp.arange(N, dtype=jnp.int32)
             receivers = jnp.repeat(idx_i, max_neighbors)
@@ -235,17 +262,13 @@ def _build_mr_core_lattice(
                 neighbor_mask = jnp.broadcast_to(neighbor_mask, neighbor_idx.shape[1:])
             capacity = neighbor_idx.shape[1]
             if capacity == 0:
-                return self_term * forces
+                return velocities_init
             receivers = jnp.where(neighbor_mask, neighbor_idx[0], 0)
             senders = jnp.where(neighbor_mask, neighbor_idx[1], 0)
             flat_mask = neighbor_mask
             dense_rows = None
 
         # --- Shared accumulation (lattice kernel) ---
-        zero_mask = (jnp.arange(n_images, dtype=jnp.int32) == zero_image_index)[None, :]
-        lattice = lattice_vecs[None, :, :]
-        velocities_init = self_term * forces
-
         def _accumulate_sparse_batch(
             velocities: jnp.ndarray,
             receivers_batch: jnp.ndarray,
@@ -259,22 +282,25 @@ def _build_mr_core_lattice(
 
             r2 = jnp.sum(rij * rij, axis=-1)
             within_rcut = r2 < rcut2
+            a_i = radii[receivers_batch][:, None]
+            a_j = radii[senders_batch][:, None]
+            if delta_cut is not None:
+                pair_cut = a_i + a_j + jnp.asarray(delta_cut, dtype=dtype)
+                within_rcut = within_rcut & (r2 < pair_cut * pair_cut)
             is_self_edge = (receivers_batch == senders_batch)[:, None]
             primary_self = is_self_edge & zero_mask
             mask_pairs = edge_mask_batch[:, None] & (~primary_self) & within_rcut
 
             forces_senders = forces[senders_batch][:, None, :]
             contrib_i = pair_contrib(
-                rij, r2, mask_pairs, forces_senders,
-                prefactor=prefactor, pair_eps2=pair_eps2).sum(axis=1)
+                rij, r2, mask_pairs, forces_senders, a_i, a_j).sum(axis=1)
             velocities = velocities + _sum_by_receiver(
                 contrib_i, receivers_batch, N, rows)
 
             if include_ordered_backflow:
                 forces_receivers = forces[receivers_batch][:, None, :]
                 contrib_j = pair_contrib(
-                    rij, r2, mask_pairs, forces_receivers,
-                    prefactor=prefactor, pair_eps2=pair_eps2).sum(axis=1)
+                    rij, r2, mask_pairs, forces_receivers, a_i, a_j).sum(axis=1)
                 velocities = velocities + ops.segment_sum(contrib_j, senders_batch, N)
             return velocities
 
@@ -317,15 +343,15 @@ def _build_mr_core_lattice(
 
 
 def _build_mr_core_min_image(
-    a: float,
     xi: float,
     eta: float,
     rcut2: float,
     neighbor_format: partition.NeighborListFormat,
     fractional_coordinates: bool,
+    delta_cut: Optional[float] = None,
 ) -> Callable[..., jnp.ndarray]:
     """Build a minimum-image real-space kernel (single image per pair)."""
-    self_factor, pair_eps2_scalar, prefactor_scalar, pair_contrib = _build_pair_contrib_fn(a, xi, eta)
+    pair_contrib = _build_pair_contrib_fn(xi, eta)
     include_ordered_backflow = neighbor_format is partition.NeighborListFormat.OrderedSparse
     uses_sparse = partition.is_sparse(neighbor_format)
 
@@ -338,6 +364,7 @@ def _build_mr_core_min_image(
         box_matrix: jnp.ndarray,
         lattice_indices: jnp.ndarray,
         zero_image_index: int,
+        radii: jnp.ndarray,
     ) -> jnp.ndarray:
         del lattice_indices, zero_image_index
         positions = jnp.asarray(positions, dtype=REAL_DTYPE)
@@ -346,10 +373,8 @@ def _build_mr_core_min_image(
         neighbor_mask = jnp.asarray(neighbor_mask, dtype=bool)
         box_matrix = jnp.asarray(box_matrix, dtype=REAL_DTYPE)
         dtype = forces.dtype
-
-        prefactor = jnp.asarray(prefactor_scalar, dtype=dtype)
-        self_term = prefactor * jnp.asarray(self_factor, dtype=dtype)
-        pair_eps2 = jnp.asarray(pair_eps2_scalar, dtype=dtype)
+        radii = jnp.asarray(radii, dtype=REAL_DTYPE)
+        self_term = polydisperse_real_self(radii, radii, xi, eta)
 
         if fractional_coordinates:
             positions_frac = positions
@@ -374,7 +399,7 @@ def _build_mr_core_min_image(
                 neighbor_mask = neighbor_mask[:, None]
             max_neighbors = neighbor_idx.shape[1]
             if max_neighbors == 0:
-                return self_term * forces
+                return self_term[:, None] * forces
             neighbor_idx_masked = jnp.where(neighbor_mask, neighbor_idx, 0)
             idx_i = jnp.arange(N, dtype=jnp.int32)
             receivers = jnp.repeat(idx_i, max_neighbors)
@@ -389,7 +414,7 @@ def _build_mr_core_min_image(
                 neighbor_mask = jnp.broadcast_to(neighbor_mask, neighbor_idx.shape[1:])
             capacity = neighbor_idx.shape[1]
             if capacity == 0:
-                return self_term * forces
+                return self_term[:, None] * forces
             receivers = jnp.where(neighbor_mask, neighbor_idx[0], 0)
             senders = jnp.where(neighbor_mask, neighbor_idx[1], 0)
             flat_mask = neighbor_mask
@@ -400,21 +425,24 @@ def _build_mr_core_min_image(
         rij = _to_real(delta_frac)
         r2 = jnp.sum(rij * rij, axis=-1)
         within_rcut = r2 < rcut2
+        a_i = radii[receivers]
+        a_j = radii[senders]
+        if delta_cut is not None:
+            pair_cut = a_i + a_j + jnp.asarray(delta_cut, dtype=dtype)
+            within_rcut = within_rcut & (r2 < pair_cut * pair_cut)
         is_self_edge = receivers == senders
         mask_pairs = flat_mask & (~is_self_edge) & within_rcut
 
-        velocities = self_term * forces
+        velocities = self_term[:, None] * forces
         forces_senders = forces[senders]
         contrib_i = pair_contrib(
-            rij, r2, mask_pairs, forces_senders,
-            prefactor=prefactor, pair_eps2=pair_eps2)
+            rij, r2, mask_pairs, forces_senders, a_i, a_j)
         velocities = velocities + _sum_by_receiver(contrib_i, receivers, N, dense_rows)
 
         if include_ordered_backflow:
             forces_receivers = forces[receivers]
             contrib_j = pair_contrib(
-                rij, r2, mask_pairs, forces_receivers,
-                prefactor=prefactor, pair_eps2=pair_eps2)
+                rij, r2, mask_pairs, forces_receivers, a_i, a_j)
             velocities = velocities + ops.segment_sum(contrib_j, senders, N)
 
         return velocities
@@ -547,6 +575,7 @@ def build_Mr_apply(
     lattice_extra: float = 0.0,
     box_jump_threshold: Optional[float] = None,
     real_space_mode: RealSpaceMode = 'auto',
+    delta_cut: Optional[float] = None,
 ):
     """Construct the neighbor-list-backed real-space mobility operator.
 
@@ -603,6 +632,8 @@ def build_Mr_apply(
 
     if rcut <= 0.0:
         raise ValueError("rcut must be positive.")
+    if delta_cut is not None and delta_cut <= 0.0:
+        raise ValueError("delta_cut must be positive when provided.")
     if lattice_extra < 0.0:
         raise ValueError("lattice_extra must be non-negative.")
     if lattice_extent is not None and int(lattice_extent) < 0:
@@ -641,12 +672,19 @@ def build_Mr_apply(
 
     rcut2 = float(rcut * rcut)
     core_lattice = _build_mr_core_lattice(
-        a, xi, eta, rcut2, neighbor_format, fractional_coordinates)
+        xi, eta, rcut2, neighbor_format, fractional_coordinates, delta_cut)
     core_min_image = _build_mr_core_min_image(
-        a, xi, eta, rcut2, neighbor_format, fractional_coordinates)
+        xi, eta, rcut2, neighbor_format, fractional_coordinates, delta_cut)
 
-    def init_fn(positions, *, extra_capacity_override=None, **kwargs):
+    def init_fn(positions, *, radii=None, extra_capacity_override=None, **kwargs):
         positions = jnp.asarray(positions)
+        if radii is None:
+            radii = jnp.full((positions.shape[0],), a, dtype=REAL_DTYPE)
+        else:
+            radii = jnp.asarray(radii, dtype=REAL_DTYPE)
+            if radii.shape != (positions.shape[0],):
+                raise ValueError(
+                    f"radii must have shape ({positions.shape[0]},); got {radii.shape}.")
         dim = int(positions.shape[1])
         box_matrix = current_box_matrix(
             displacement_fn, box_fn, dim, fractional_coordinates=fractional_coordinates, **kwargs)
@@ -689,6 +727,9 @@ def build_Mr_apply(
             lattice_indices=lattice_indices, # type: ignore
             zero_image_index=zero_idx, # type: ignore
             box_matrix=box_matrix, # type: ignore
+            radii=radii, # type: ignore
+            jacobi_diagonal=(1.0 / jnp.sqrt(
+                polydisperse_real_self(radii, radii, xi, eta)))[:, None], # type: ignore
             fractional_coordinates=fractional_coordinates, # type: ignore
             core_fn=core_fn_init, # type: ignore
         )
@@ -742,6 +783,7 @@ def build_Mr_apply(
             box_matrix_local,
             lattice_indices_local,
             zero_idx,
+            state.radii,
         )
 
         next_state = RealSpaceState(
@@ -749,6 +791,8 @@ def build_Mr_apply(
             lattice_indices=lattice_indices_local, # type: ignore
             zero_image_index=zero_idx, # type: ignore
             box_matrix=box_matrix_local, # type: ignore
+            radii=state.radii, # type: ignore
+            jacobi_diagonal=state.jacobi_diagonal, # type: ignore
             fractional_coordinates=fractional_coordinates, # type: ignore
             core_fn=core_fn_selected, # type: ignore
         )
@@ -809,6 +853,7 @@ def mr_matvec(state: RealSpaceState,
         state.box_matrix,
         state.lattice_indices,
         state.zero_image_index,
+        state.radii,
     )
 
     return v_real

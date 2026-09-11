@@ -77,10 +77,12 @@ High-level function for building complete RPY mobility operators:
 - `build_rpy_mobility()`: Accepts JAX-MD space functions (works with static and shearing boxes)
 
 #### `rpy_real.py` - Real-Space Mobility
-Implements M^(r) using Fiore's closed-form F1,F2 coefficients:
+Implements M^(r) with dimensional transverse/longitudinal pair coefficients:
 - `build_Mr_apply()`: Returns `(init_fn, apply_fn)` that manage neighbor lists automatically
 - `F1F2_closed_form()`: Viscosity-independent geometric coefficients F1(r; a, ξ) and F2(r; a, ξ) from Fiore Appendix A
 - `Mr_self()`: Eta-independent self-mobility factor; multiply by 1/(6πηa) for Cartesian self-mobility
+- `polydisperse_real_fg()`: Exact branch-free unequal-radius UF kernel generated from the spherical-shell master function
+- `species_from_radii()`: Group per-particle radii into a discrete species table, collapsing round-off duplicates
 
 #### `rpy_wave.py` - Wave-Space Mobility  
 Implements M^(w) using Spectral Ewald:
@@ -132,6 +134,92 @@ velocities, noise, state, info = apply_fn(
 ```
 
 `xi` must be positive; values with `xi * a ≈ 0.5` are a good starting point.
+
+### Discrete polydisperse UF mobility
+
+The force-to-translation and Brownian paths accept a table of exact radii in
+place of the scalar `a`. Each particle's own radius then goes to `init_fn`,
+which classifies it against the declared table:
+
+```python
+init_fn, apply_fn = rpy.build_rpy_mobility(
+    space_fns,
+    a=jnp.array([1.0, 1.5]),   # scalar for monodisperse, table for polydisperse
+    xi=0.7,
+    eta=1.0,
+    delta_cut=3.0,             # surface-to-surface real-space cutoff
+    P=12,
+    Mgrid=48,
+)
+
+state = init_fn(positions, radii=jnp.array([1.0, 1.5, 1.0]))
+velocities, state = apply_fn(state, positions, forces)
+```
+
+Integer labels into the table work too — `init_fn(positions, species=...)` —
+but radii are usually what you already have, and classifying them is safer
+than maintaining a parallel label array.
+
+The low-level wave builders (`build_wave_modes`, `build_Mw_state`, and
+`build_Mw`) also accept species metadata without a redundant scalar `a`:
+
+```python
+wave_state = rpy_wave.build_Mw_state(
+    box, xi=0.7, eta=1.0, Mx=32, My=32, Mz=32, P_support=8,
+    species=labels, species_radii=jnp.array([1.0, 1.5]))
+```
+
+For monodisperse calls, `a` remains required. Existing positional calls
+continue to work. Import the low-level module with
+`from jax_md.hydro import rpy_wave`.
+
+If you need to build the table from data, `rpy.species_from_radii(radii)`
+returns `(table, labels)`, collapsing radii that differ only by round-off
+onto one species. That guard runs on the table as well: two entries within a
+relative `1e-6` of each other are rejected rather than silently costing two
+sets of FFTs. Use `species_rtol=` on the builder to widen the matching
+tolerance.
+
+**Cost.** The table length is the number of wave-space FFT sets, and the
+wave-space work grows roughly linearly in it — measured at `N=4000`,
+`Mgrid=48`, `P=8`: 32 ms monodisperse, 69 ms for 2 species, 113 ms for 4,
+303 ms for 8. Treat 2–4 species as the practical ceiling and bin a continuous
+size distribution onto a coarse table. Radius tables are UF-only: stresslets,
+constraints, rotation, lubrication and Stokesian Dynamics remain
+monodisperse.
+
+**Cutoffs.** `delta_cut` is a surface gap and means the same thing for a
+scalar radius and for a table: the neighbor list uses the global radius
+`2*max(a) + delta_cut` and each pair is additionally filtered at
+`a_i + a_j + delta_cut`. `rcut` is the absolute centre-to-centre alternative,
+also valid in both modes, with no per-pair filtering. They are mutually
+exclusive. A table defaults to gap semantics, because one absolute cutoff is
+a different number of surface gaps for each size ratio.
+
+For automatic tuning, pass the same table to the estimator. It uses the
+minimum radius for the wave-error bound, the maximum for the global cutoff,
+and the population-weighted cubic mean for the xi heuristic:
+
+```python
+params = rpy.estimate_rpy_params(
+    1e-4, box, jnp.array([1.0, 1.5]), N, phi,
+    species_counts=jnp.array([800, 200]),
+)
+
+init_fn, apply_fn = rpy.build_rpy_mobility(
+    space_fns, a=jnp.array([1.0, 1.5]), eta=1.0,
+    **params.as_builder_kwargs())
+```
+
+`as_builder_kwargs()` emits `xi`, `rcut`, `P`, `Mx/My/Mz`, `theta` and
+`lattice_extent`, so an estimate reaches the builder (or the `simulate` RPY
+integrators) without transcribing fields by hand. `params.delta_cut` is the
+surface gap the estimator solved for; it is `None` for a scalar radius, where
+Fiore's bound is an absolute cutoff with no surface-gap counterpart.
+
+Existing monodisperse calls continue to use a scalar `a=...` unchanged.
+Validate the real-space kernel in float64; cancellation makes very small
+unequal-particle separations less accurate in float32.
 
 ## Worked examples
 

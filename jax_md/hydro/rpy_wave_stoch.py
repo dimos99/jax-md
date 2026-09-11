@@ -7,6 +7,7 @@ from jax_md.hydro.rpy_wave_det_helpers import (
     REAL_DTYPE,
     COMPLEX_DTYPE,
     positions_to_fractional,
+    sinc,
 )
 from jax_md.hydro.rpy_wave_det import (
     WaveSpaceState,
@@ -164,6 +165,9 @@ def _modes_from_state(state: WaveSpaceState):
 
 def build_Mw_sqrt_sampler(state: WaveSpaceState):
     """Build stochastic sampler matching the wave-space covariance.
+
+    Species default to the supplied state's labels and radii. Explicit
+    ``species`` / ``species_radii`` arguments override them at call time.
     
     Constructs a sampler that generates Brownian velocities with covariance
     M^(w) by applying the operator sqrt(M^(w)) to Gaussian white noise.
@@ -209,8 +213,11 @@ def build_Mw_sqrt_sampler(state: WaveSpaceState):
     base_A = jnp.asarray(params.A, dtype=REAL_DTYPE)
     base_inv = jnp.linalg.inv(base_A)
 
+    K = modes["K"]
+
     @jax.jit
-    def Mw_sqrt(key, positions, current_box=None, transform=None):
+    def Mw_sqrt(key, positions, current_box=None, transform=None,
+                species=state.species, species_radii=state.species_radii):
         A_curr = base_A if current_box is None else current_box
         if transform is None:
             transform = jnp.eye(3, dtype=REAL_DTYPE) if current_box is None else base_inv @ A_curr
@@ -219,9 +226,19 @@ def build_Mw_sqrt_sampler(state: WaveSpaceState):
         st = build_stencils_frac(positions_frac, Mx, My, Mz, P, alpha)
         draw = _hermitian_gaussian_modes(key, (Mx, My, Mz, 3))
         modes_q = jnp.einsum('...ij,...j->...i', Bhalf_complex, draw)
-        modes_q = Pshape[..., None] * modes_q
-        u_grid = ifft_vec(modes_q)
-        velocities = gather(u_grid, st, Mx, My, Mz)
+        if species is None or species_radii is None:
+          modes_q = Pshape[..., None] * modes_q
+          velocities = gather(ifft_vec(modes_q), st, Mx, My, Mz)
+        else:
+          species = jnp.asarray(species, dtype=jnp.int32)
+          species_radii = jnp.asarray(species_radii, dtype=REAL_DTYPE)
+          velocities = jnp.zeros(positions.shape, dtype=REAL_DTYPE)
+          for species_id in range(species_radii.shape[0]):
+            shape_s = sinc(K * species_radii[species_id])
+            gathered = gather(
+                ifft_vec(shape_s[..., None] * modes_q), st, Mx, My, Mz)
+            velocities = velocities + jnp.where(
+                (species == species_id)[:, None], gathered, 0.0)
         return noise_scale * (V_sqrt * velocities)
 
     return Mw_sqrt
@@ -229,6 +246,9 @@ def build_Mw_sqrt_sampler(state: WaveSpaceState):
 
 def build_Mw_apply_and_sample(state: WaveSpaceState):
     """Fused deterministic + stochastic operator.
+
+    Species default to the supplied state's labels and radii. Explicit
+    ``species`` / ``species_radii`` arguments override them at call time.
     
     Constructs a combined operator that computes both the deterministic mobility
     response (M^(w) · F) and the stochastic Brownian velocities (sqrt(M^(w)) · ξ)
@@ -279,8 +299,11 @@ def build_Mw_apply_and_sample(state: WaveSpaceState):
     base_A = jnp.asarray(params.A, dtype=REAL_DTYPE)
     base_inv = jnp.linalg.inv(base_A)
 
+    K = modes["K"]
+
     @jax.jit
-    def fused(key, positions, forces, current_box=None, transform=None):
+    def fused(key, positions, forces, current_box=None, transform=None,
+              species=state.species, species_radii=state.species_radii):
         A_curr = base_A if current_box is None else current_box
         if transform is None:
             transform = jnp.eye(3, dtype=REAL_DTYPE) if current_box is None else base_inv @ A_curr
@@ -288,21 +311,49 @@ def build_Mw_apply_and_sample(state: WaveSpaceState):
         positions_frac = jnp.mod(positions_frac_curr @ transform.T, 1.0)
         st = build_stencils_frac(positions_frac, Mx, My, Mz, P, alpha)
 
-        force_grid = spread(forces, st, Mx, My, Mz)
-        force_grid = sigma_inv * force_grid
-        force_q = fft_vec(force_grid)
-        P_force_q = Pshape[..., None] * force_q
-        BP_force_q = jnp.einsum('...ij,...j->...i', Bfluid, P_force_q)
-        Uq_det = Pshape[..., None] * BP_force_q
-        u_grid_det = ifft_vec(Uq_det)
-        velocities_det = gather(u_grid_det, st, Mx, My, Mz)
+        if species is None or species_radii is None:
+          force_grid = spread(forces, st, Mx, My, Mz)
+          force_q = fft_vec(sigma_inv * force_grid)
+          shaped_force_q = Pshape[..., None] * force_q
+        else:
+          species = jnp.asarray(species, dtype=jnp.int32)
+          species_radii = jnp.asarray(species_radii, dtype=REAL_DTYPE)
+          shaped_force_q = jnp.zeros((Mx, My, Mz, 3), dtype=COMPLEX_DTYPE)
+          for species_id in range(species_radii.shape[0]):
+            member = species == species_id
+            force_grid = spread(
+                jnp.where(member[:, None], forces, 0.0), st, Mx, My, Mz)
+            force_q = fft_vec(sigma_inv * force_grid)
+            shape_s = sinc(K * species_radii[species_id])
+            shaped_force_q = shaped_force_q + shape_s[..., None] * force_q
+        BP_force_q = jnp.einsum('...ij,...j->...i', Bfluid, shaped_force_q)
+
+        if species is None or species_radii is None:
+          Uq_det = Pshape[..., None] * BP_force_q
+          velocities_det = gather(ifft_vec(Uq_det), st, Mx, My, Mz)
+        else:
+          velocities_det = jnp.zeros_like(forces)
+          for species_id in range(species_radii.shape[0]):
+            shape_s = sinc(K * species_radii[species_id])
+            gathered = gather(
+                ifft_vec(shape_s[..., None] * BP_force_q), st, Mx, My, Mz)
+            velocities_det = velocities_det + jnp.where(
+                (species == species_id)[:, None], gathered, 0.0)
         U_det = V_box * velocities_det
 
         modes_q = _hermitian_gaussian_modes(key, (Mx, My, Mz, 3))
         modes_q = jnp.einsum('...ij,...j->...i', Bhalf_complex, modes_q)
-        modes_q = Pshape[..., None] * modes_q
-        u_grid_sto = ifft_vec(modes_q)
-        velocities_sto = gather(u_grid_sto, st, Mx, My, Mz)
+        if species is None or species_radii is None:
+          velocities_sto = gather(
+              ifft_vec(Pshape[..., None] * modes_q), st, Mx, My, Mz)
+        else:
+          velocities_sto = jnp.zeros_like(forces)
+          for species_id in range(species_radii.shape[0]):
+            shape_s = sinc(K * species_radii[species_id])
+            gathered = gather(
+                ifft_vec(shape_s[..., None] * modes_q), st, Mx, My, Mz)
+            velocities_sto = velocities_sto + jnp.where(
+                (species == species_id)[:, None], gathered, 0.0)
         U_sto = noise_scale * (V_sqrt * velocities_sto)
 
         return U_det, U_sto

@@ -1196,3 +1196,51 @@ def test_build_rejects_nonpositive_physical_params(bad_kwargs):
   params.update(bad_kwargs)
   with pytest.raises(ValueError):
     rpy.build_rpy_mobility(space_fns, **params)
+
+
+def test_lanczos_breakdown_is_exact_termination_not_failure():
+  """Lanczos breakdown means the Krylov space is M-invariant, so the
+  projection is exactly sqrt(M) v. It must be reported as converged, not as a
+  failure to reach the tolerance.
+
+  Regression: an operator with a degenerate spectrum (any multiple of the
+  identity -- e.g. a preconditioned M^r whose neighbor list is empty) broke
+  down at step 1, left `rel_change` at its initial `inf`, and raised
+  `RuntimeError: ... (rel_change=inf, iters=1)` while holding a
+  machine-precision answer. No tol or iters setting could avoid it, since
+  `inf > tol` for every tol.
+  """
+  from jax_md.hydro.rpy_real_stoch import lanczos_sqrt_mv
+
+  v = jnp.asarray(
+      np.random.default_rng(0).normal(size=(4, 11)), dtype=_dtype())
+  atol = 1e-13 if jax.config.jax_enable_x64 else 1e-5
+
+  # M = c I: every vector is an eigenvector, so breakdown occurs at step 1.
+  for c in (2.5, 1.0, 0.037):
+    approx, rel_change, iters_used, converged = lanczos_sqrt_mv(
+        lambda _p, x: c * x, None, v, iters=20, tol=1e-3, return_info=True)
+    assert int(iters_used) == 1
+    assert bool(converged), f'breakdown at c={c} reported as not converged'
+    assert float(rel_change) == 0.0
+    np.testing.assert_allclose(
+        np.asarray(approx), np.sqrt(c) * np.asarray(v), rtol=atol, atol=atol)
+
+  # Two distinct eigenvalues: exact termination at step 2, likewise converged.
+  d = jnp.asarray(
+      np.concatenate([np.full(22, 1.0), np.full(22, 4.0)]).reshape(4, 11),
+      dtype=_dtype())
+  approx, rel_change, iters_used, converged = lanczos_sqrt_mv(
+      lambda _p, x: d * x, None, v, iters=20, tol=1e-3, return_info=True)
+  assert int(iters_used) == 2
+  assert bool(converged)
+  np.testing.assert_allclose(
+      np.asarray(approx), np.sqrt(np.asarray(d)) * np.asarray(v),
+      rtol=atol, atol=atol)
+
+  # A zero right-hand side still terminates cleanly.
+  approx, rel_change, iters_used, converged = lanczos_sqrt_mv(
+      lambda _p, x: 2.5 * x, None, jnp.zeros_like(v), iters=20, tol=1e-3,
+      return_info=True)
+  assert bool(converged) and float(rel_change) == 0.0
+  np.testing.assert_allclose(np.asarray(approx), 0.0, atol=atol)

@@ -11,8 +11,10 @@ with:
   - D / D† : NUDFT / adjoint NUDFT (Eq. 3.16), accelerated via NUFFT
     quadrature (Eq. 3.19). In code, this corresponds to
       `build_stencils_frac` + `spread` / `gather` + `fft_vec` / `ifft_vec`.
-  - P      : particle shape factor (Eq. 3.18), `P(k) = sinc(ka)`, implemented by
-      `build_P_modes`.
+  - P      : particle shape factor (Eq. 3.18), `P_s(k) = sinc(k a_s)`. A
+      single precomputed mode is used for monodisperse systems; discrete
+      polydisperse systems apply one dynamic mode per species during
+      spreading and interpolation.
   - B      : Hasimoto-screened Stokeslet with transverse projection (Eq. 3.17),
       implemented by `build_B_modes`.
   - deconv : Spectral Ewald deconvolution |ĥ(q)|^{-2} used to correct NUFFT
@@ -28,12 +30,15 @@ Stochastic utilities live in `rpy_wave_stoch.py`.
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+from functools import partial
 from typing import Callable, Optional
 
 from jax_md import dataclasses
 
 from jax_md.hydro.rpy_wave_det_helpers import (
     REAL_DTYPE,
+    COMPLEX_DTYPE,
     make_reciprocal,
     positions_to_fractional,
     q_grid,
@@ -156,6 +161,8 @@ class WaveSpaceState:
 
   params: WaveSpaceParams
   modes: dict
+  species: Optional[jnp.ndarray] = None
+  species_radii: Optional[jnp.ndarray] = None
   apply_fn: Optional[Callable] = dataclasses.field(default=None, metadata={'static': True})
   sqrt_fn: Optional[Callable] = dataclasses.field(default=None, metadata={'static': True})
   fused_fn: Optional[Callable] = dataclasses.field(default=None, metadata={'static': True})
@@ -187,6 +194,8 @@ def _build_wave_state(
   return WaveSpaceState(
       params=template.params,
       modes=template.modes,
+      species=template.species,
+      species_radii=template.species_radii,
       apply_fn=apply_fn,
       sqrt_fn=sqrt_fn,
       fused_fn=fused_fn,
@@ -201,24 +210,27 @@ def _resolve_apply_fn(state: WaveSpaceState) -> Callable:
 
 
 def build_wave_modes(A,
-                     a,
-                     xi,
-                     eta,
-                     Mx,
-                     My,
-                     Mz,
-                     P_support,
+                     a=None,
+                     xi=None,
+                     eta=None,
+                     Mx=None,
+                     My=None,
+                     Mz=None,
+                     P_support=None,
                      theta=None,
                      *,
-                     fractional_coordinates: bool = True):
+                     fractional_coordinates: bool = True,
+                     species: Optional[jnp.ndarray] = None,
+                     species_radii: Optional[jnp.ndarray] = None):
     """Precompute P†BP tensors and metadata on the FFT grid.
 
     Parameters
     ----------
     A : array_like (3,3)
         Periodic cell matrix in real units.
-    a : float
-        Sphere radius.
+    a : float, optional
+        Monodisperse sphere radius. May be omitted when species metadata is
+        supplied; the table then determines every particle's radius.
     xi : float
         Ewald splitting parameter.
     eta : float
@@ -231,6 +243,10 @@ def build_wave_modes(A,
         SE window parameter; auto-chosen if None.
     fractional_coordinates : bool, optional
         Whether input positions for the resulting operators are fractional (default True).
+    species, species_radii : array_like, optional
+        Supply both or neither. Species are one-dimensional integer labels
+        indexing a nonempty table of positive, finite radii. Construction
+        validates metadata on the host before allocating modes.
 
     Returns
     -------
@@ -238,6 +254,41 @@ def build_wave_modes(A,
         WaveSpaceState containing grid metadata and the precomputed Pshape, Bfluid, and Bhalf tensors
         (accessible under ``state.modes``).
     """
+
+    # Defaults preserve positional compatibility while allowing a to be omitted.
+    required = dict(xi=xi, eta=eta, Mx=Mx, My=My, Mz=Mz, P_support=P_support)
+    missing = [name for name, value in required.items() if value is None]
+    if missing:
+        raise TypeError('Missing required wave parameters: ' + ', '.join(missing))
+
+    # Validate host-side metadata before casting labels or allocating FFT modes.
+    if (species is None) != (species_radii is None):
+        raise ValueError('species and species_radii must be supplied together.')
+    if species is not None:
+        labels = np.asarray(species)
+        radii = np.asarray(species_radii)
+        if labels.ndim != 1 or not np.issubdtype(labels.dtype, np.integer):
+            raise ValueError('species must be a one-dimensional array of integer labels.')
+        if (radii.ndim != 1 or radii.size == 0
+                or not np.issubdtype(radii.dtype, np.number)
+                or np.iscomplexobj(radii)):
+            raise ValueError('species_radii must be a nonempty one-dimensional array of real radii.')
+        if not np.all(np.isfinite(radii)) or np.any(radii <= 0):
+            raise ValueError('species_radii must contain only positive, finite radii.')
+        if np.any(labels < 0) or np.any(labels >= radii.size):
+            raise ValueError(f'species labels must be in [0, {radii.size}).')
+        species = jnp.asarray(labels, dtype=jnp.int32)
+        species_radii = jnp.asarray(radii, dtype=REAL_DTYPE)
+        if (not np.all(np.isfinite(np.asarray(species_radii)))
+                or np.any(np.asarray(species_radii) <= 0)):
+            raise ValueError('species_radii must remain positive and finite in the solver dtype.')
+
+    if a is None:
+        if species_radii is None:
+            raise ValueError('a is required for monodisperse wave mobility.')
+        # Scalar modes are unused by species evaluation, but retain a valid
+        # reference radius in the shared state layout for compatibility.
+        a = float(species_radii[0])
 
     # Prepare parameters
     A = jnp.asarray(A, dtype=REAL_DTYPE)
@@ -291,7 +342,13 @@ def build_wave_modes(A,
         volume=float(grid["V"]),
         fractional_coordinates=fractional_coordinates,
     )
-    return WaveSpaceState(params=params, modes=modes)
+    return WaveSpaceState(
+        params=params,
+        modes=modes,
+        species=None if species is None else jnp.asarray(species, dtype=jnp.int32),
+        species_radii=(None if species_radii is None else
+                       jnp.asarray(species_radii, dtype=REAL_DTYPE)),
+    )
 
 
 # ----------------------------
@@ -299,6 +356,9 @@ def build_wave_modes(A,
 # ----------------------------
 def make_wave_matvec(state: WaveSpaceState) -> Callable[[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
     """Return Mw(positions, forces) using precomputed modes.
+
+    Species default to the supplied state's labels and radii. Explicit
+    ``species`` / ``species_radii`` arguments override them at call time.
 
     Parameters
     ----------
@@ -325,7 +385,8 @@ def make_wave_matvec(state: WaveSpaceState) -> Callable[[jnp.ndarray, jnp.ndarra
     base_inv = jnp.linalg.inv(base_A)
 
     @jax.jit
-    def Mw_core(positions, forces, current_box=None, transform=None):
+    def Mw_core(positions, forces, current_box=None, transform=None,
+                species=state.species, species_radii=state.species_radii):
         """Apply Mw using the precomputed wave-space modes.
 
         Parameters
@@ -353,35 +414,58 @@ def make_wave_matvec(state: WaveSpaceState) -> Callable[[jnp.ndarray, jnp.ndarra
         forces = jnp.asarray(forces, dtype=REAL_DTYPE)
 
         st = build_stencils_frac(positions_frac, Mx, My, Mz, P, alpha)
-        force_grid = spread(forces, st, Mx, My, Mz)
-        force_grid = sigma_inv * force_grid
-        force_q = fft_vec(force_grid)
+        if species is None or species_radii is None:
+          force_grid = spread(forces, st, Mx, My, Mz)
+          force_q = fft_vec(sigma_inv * force_grid)
+          shaped_force_q = Pshape[..., None] * force_q
+        else:
+          species = jnp.asarray(species, dtype=jnp.int32)
+          species_radii = jnp.asarray(species_radii, dtype=REAL_DTYPE)
+          shaped_force_q = jnp.zeros((Mx, My, Mz, 3), dtype=COMPLEX_DTYPE)
+          for species_id in range(species_radii.shape[0]):
+            member = species == species_id
+            force_grid = spread(
+                jnp.where(member[:, None], forces, 0.0), st, Mx, My, Mz)
+            force_q = fft_vec(sigma_inv * force_grid)
+            shape_s = sinc(modes['K'] * species_radii[species_id])
+            shaped_force_q = shaped_force_q + shape_s[..., None] * force_q
 
-        P_force_q = Pshape[..., None] * force_q
-        BP_force_q = jnp.einsum('...ij,...j->...i', Bfluid, P_force_q)
-        Uq = Pshape[..., None] * BP_force_q
-
-        u_grid = ifft_vec(Uq)
-        velocities = gather(u_grid, st, Mx, My, Mz)
+        BP_force_q = jnp.einsum('...ij,...j->...i', Bfluid, shaped_force_q)
+        if species is None or species_radii is None:
+          Uq = Pshape[..., None] * BP_force_q
+          velocities = gather(ifft_vec(Uq), st, Mx, My, Mz)
+        else:
+          velocities = jnp.zeros_like(forces)
+          for species_id in range(species_radii.shape[0]):
+            shape_s = sinc(modes['K'] * species_radii[species_id])
+            gathered = gather(
+                ifft_vec(shape_s[..., None] * BP_force_q), st, Mx, My, Mz)
+            velocities = velocities + jnp.where(
+                (species == species_id)[:, None], gathered, 0.0)
         return V_box * velocities
 
     return Mw_core
 
 
 def build_Mw(A,
-             a,
-             xi,
-             eta,
-             Mx,
-             My,
-             Mz,
-             P_support,
+             a=None,
+             xi=None,
+             eta=None,
+             Mx=None,
+             My=None,
+             Mz=None,
+             P_support=None,
              *,
              theta=None,
              fractional_coordinates: bool = True,
              attach_sqrt: bool = False,
-             attach_fused: bool = False):
+             attach_fused: bool = False,
+             species=None,
+             species_radii=None):
   """Construct init/apply pair mirroring the real-space builder style.
+
+  Species metadata follows :func:`build_Mw_state`; ``a`` may be omitted
+  when both ``species`` and ``species_radii`` are supplied.
 
   Returns
   -------
@@ -401,6 +485,8 @@ def build_Mw(A,
       P_support,
       theta,
       fractional_coordinates=fractional_coordinates,
+      species=species,
+      species_radii=species_radii,
   )
 
   def init_fn():
@@ -415,7 +501,8 @@ def build_Mw(A,
       raise ValueError("Wave-space state must be a WaveSpaceState instance.")
     apply_core = _resolve_apply_fn(state)
     velocities = apply_core(
-        positions, forces, current_box=current_box, transform=transform
+        positions, forces, current_box=current_box, transform=transform,
+        species=state.species, species_radii=state.species_radii,
     )
     return velocities, state
 
@@ -423,16 +510,32 @@ def build_Mw(A,
 
 
 def build_Mw_apply(state: WaveSpaceState):
-  """Return Mw(positions, forces) from a WaveSpaceState."""
+  """Return Mw(positions, forces), binding the supplied state's species."""
   if not isinstance(state, WaveSpaceState):
     raise ValueError("build_Mw_apply requires a WaveSpaceState.")
-  return _resolve_apply_fn(state)
+  apply_fn = _resolve_apply_fn(state)
+  if state.species is not None or state.species_radii is not None:
+    # Cached callables may have been built before these species were assigned.
+    return partial(apply_fn, species=state.species,
+                   species_radii=state.species_radii)
+  return apply_fn
 
 
-def build_Mw_state(A, a, xi, eta, Mx, My, Mz, P_support, *,
+def build_Mw_state(A, a=None, xi=None, eta=None, Mx=None, My=None, Mz=None,
+                   P_support=None, *,
                    theta=None, fractional_coordinates=True,
-                   attach_sqrt=False, attach_fused=False):
-  """Construct a WaveSpaceState with explicit parameters and cached operators."""
+                   attach_sqrt=False, attach_fused=False,
+                   species=None, species_radii=None):
+  """Construct a wave state with explicit parameters and cached operators.
+
+  Supply both ``species`` (one integer label per particle) and
+  ``species_radii`` (a nonempty table of positive, finite radii), or neither
+  for monodisperse mobility. Labels must index the radius table. Metadata
+  is validated on the host at construction; JIT runtime overrides must
+  satisfy the same contract.
+  ``a`` is required only for monodisperse mobility. All other physical and
+  grid parameters remain required; existing positional calls are supported.
+  """
   base_state = build_wave_modes(
       A,
       a,
@@ -444,6 +547,8 @@ def build_Mw_state(A, a, xi, eta, Mx, My, Mz, P_support, *,
       P_support,
       theta,
       fractional_coordinates=fractional_coordinates,
+      species=species,
+      species_radii=species_radii,
   )
   return _build_wave_state(
       base_state,
@@ -470,7 +575,9 @@ def mw_matvec(state: WaveSpaceState,
   positions = jnp.asarray(positions, dtype=REAL_DTYPE)
   vec = jnp.asarray(vec, dtype=REAL_DTYPE)
   apply_fn = _resolve_apply_fn(state)
-  return apply_fn(positions, vec, current_box=current_box, transform=transform)
+  return apply_fn(
+      positions, vec, current_box=current_box, transform=transform,
+      species=state.species, species_radii=state.species_radii)
 
 
 # ----------------------------

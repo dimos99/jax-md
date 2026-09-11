@@ -14,10 +14,11 @@ using FFTs, with parameters chosen to meet user-specified error tolerances.
 Reference: Fiore et al., J. Chem. Phys. 146, 124116 (2017).
 """
 
-from typing import Callable, Optional, Sequence, Tuple
+from typing import Callable, Optional, Sequence, Tuple, Union
 import itertools
 import math
 import warnings
+import numpy as np
 
 import jax
 import jax.numpy as jnp
@@ -34,6 +35,7 @@ from jax_md.hydro.rpy_wave import (
   q_grid,
   k_from_q,
   build_P_modes,
+  sinc,
   build_Pdip_modes,
   build_B_modes,
   build_stencils_frac,
@@ -49,7 +51,6 @@ from jax_md.hydro.rpy_real import (
   Mr_self,
   current_box_matrix,
   jacobi_from_self,
-  identity_preconditioner,
   Preconditioner,
 )
 from jax_md.hydro.rpy_moments import (
@@ -143,6 +144,158 @@ def _normalize_runtime_shear_kwargs(kwargs, dim: int):
       result['gamma_xz'] = shear_arr[1]
       result['gamma_yz'] = shear_arr[2]
   return result
+
+
+# -----------------------------------------------------------------------------
+# Discrete radius species
+# -----------------------------------------------------------------------------
+#: Relative tolerance for species grouping, table validation, and matching.
+SPECIES_RTOL = 1e-6
+
+
+def _normalize_radius_table(a, name: str = 'a', *, rtol: float = SPECIES_RTOL):
+  """Split ``a`` into ``(reference_radius, table, is_polydisperse)``.
+
+  ``a`` is either a positive scalar (monodisperse) or a one-dimensional table
+  of distinct radii, one wave-space shape factor per entry. ``rtol`` sets
+  the minimum relative separation of table entries and is also used when
+  matching per-particle radii against the table.
+  """
+  if not math.isfinite(rtol) or rtol < 0.0:
+    raise ValueError(f'rtol must be non-negative and finite; got {rtol}.')
+  values = np.asarray(a, dtype=np.float64)
+  if values.ndim == 0:
+    return _check_positive(float(values), name), None, False
+  if values.ndim != 1 or values.size == 0:
+    raise ValueError(
+        f'{name} must be a positive scalar or a non-empty one-dimensional '
+        f'table of radii; got an array of shape {values.shape}.')
+  if not np.all(np.isfinite(values)) or np.any(values <= 0.0):
+    raise ValueError(f'Every radius in {name} must be positive and finite.')
+  order = np.argsort(values)
+  ordered = values[order]
+  if ordered.size > 1:
+    duplicate = np.diff(ordered) / ordered[1:] <= rtol
+    if np.any(duplicate):
+      first = int(np.argmax(duplicate))
+      raise ValueError(
+          f'{name} entries {ordered[first]!r} and {ordered[first + 1]!r} are '
+          f'the same radius to within a relative {rtol:g}. Duplicate '
+          f'entries each cost a full set of wave-space FFTs and make the '
+          f'radius-to-species assignment ambiguous; merge them into one.')
+  return float(values[0]), values, True
+
+
+def species_from_radii(radii, *, rtol: float = SPECIES_RTOL):
+  """Group per-particle radii into a discrete species table.
+
+  Each radius is within a relative distance of ``rtol`` of its species
+  representative. Representatives are selected from the input, starting
+  with the largest radius and adding the largest remaining radius outside
+  that tolerance. Labels select the nearest radius by relative distance,
+  just as the initializer does. This prevents small gaps from merging distinct
+  sizes. Use this to *build* a table from data; once the table exists,
+  prefer passing it to ``build_rpy_mobility`` and handing the per-particle
+  radii straight to ``init_fn``, which classifies them against the declared
+  table instead of re-deriving it.
+
+  Args:
+    radii: One-dimensional array of per-particle radii.
+    rtol: Relative tolerance used to group radii.
+
+  Returns:
+    ``(species_radii, species)``: the ``(n_species,)`` float table of group
+    radii in increasing order, and the ``(n_particles,)`` int32 labels.
+  """
+  values = np.asarray(radii, dtype=np.float64)
+  if values.ndim != 1 or values.size == 0:
+    raise ValueError('radii must be a non-empty one-dimensional array.')
+  if not np.all(np.isfinite(values)) or np.any(values <= 0.0):
+    raise ValueError('Every radius must be positive and finite.')
+  if not math.isfinite(rtol) or rtol < 0.0:
+    raise ValueError(f'rtol must be non-negative and finite; got {rtol}.')
+
+  ordered = np.sort(values)
+  representatives = [ordered[-1]]
+  for radius in ordered[-2::-1]:
+    representative = representatives[-1]
+    # Descending selection uses the larger radius as the denominator, just
+    # like the table's duplicate guard. Every input matches a representative,
+    # and every pair of representatives passes that guard.
+    if (representative - radius) / representative > rtol:
+      representatives.append(radius)
+  table = np.asarray(representatives[::-1], dtype=np.float64)
+  n_species = int(table.size)
+  species = _species_from_declared_table(values, table, values.size, rtol=rtol)
+
+  if n_species > 1 and n_species * 2 >= values.size:
+    warnings.warn(
+        f'species_from_radii found {n_species} species among '
+        f'{values.size} particles. The wave-space cost grows roughly linearly '
+        f'in the species count, so a near-continuous size distribution should '
+        f'be binned onto a coarser table before use.',
+        UserWarning,
+        stacklevel=2,
+    )
+  return table, species
+
+
+def _species_from_declared_table(radii, table, n_particles, *, rtol):
+  """Assign radii to the nearest table entry by relative distance."""
+  values = np.asarray(radii, dtype=np.float64)
+  if values.shape != (n_particles,):
+    raise ValueError(
+        f'radii must have shape ({n_particles},); got {values.shape}.')
+  if not np.all(np.isfinite(values)) or np.any(values <= 0.0):
+    raise ValueError('Every radius must be positive and finite.')
+  nearest = np.zeros(values.shape, dtype=np.int64)
+  best = np.abs(values - table[0]) / table[0]
+  for label in range(1, table.size):
+    distance = np.abs(values - table[label]) / table[label]
+    closer = distance < best
+    nearest = np.where(closer, label, nearest)
+    best = np.where(closer, distance, best)
+  unmatched = best > rtol
+  if np.any(unmatched):
+    first = int(np.argmax(unmatched))
+    raise ValueError(
+        f'radii[{first}] = {values[first]!r} matches no entry of the species '
+        f'table {table.tolist()} to within a relative {rtol:g} (nearest is '
+        f'{table[nearest[first]]!r}). Radii passed to init_fn are classified '
+        f'against the table declared when the mobility was built; pass the '
+        f'table as a= to build_rpy_mobility, or raise species_rtol if this '
+        f'gap is round-off rather than a genuinely different size.')
+  return nearest.astype(np.int32)
+
+
+def _validate_species_labels(species, n_particles, n_species):
+  """Validate explicit integer species labels."""
+  labels = np.asarray(species)
+  if labels.shape != (n_particles,):
+    raise ValueError(
+        f'species must have shape ({n_particles},); got {labels.shape}.')
+  if not np.all(np.isfinite(labels)):
+    raise ValueError('Every species label must be a finite integer.')
+  if np.any(labels != labels.astype(np.int32)):
+    raise ValueError('Species labels must be integers.')
+  labels = labels.astype(np.int32)
+  if np.any(labels < 0) or np.any(labels >= n_species):
+    raise ValueError(f'Species labels must lie in [0, {n_species}).')
+  return labels
+
+
+def _warn_unused_species(species, n_species):
+  """Warn about configured species with no particles in this configuration."""
+  unused = sorted(set(range(n_species)) - set(np.unique(species).tolist()))
+  if unused:
+    warnings.warn(
+        f'Radius-table entries {unused} have no particles in this '
+        f'configuration. The mobility is still correct, but each unused entry '
+        f'costs a full set of wave-space FFTs; drop it from the table to '
+        f'avoid the work.',
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -264,7 +417,38 @@ class RpyParameterEstimate:
   theta: float
   m: float
   lattice_extent: int
+  #: Surface-gap cutoff, set only when the estimate was made for a radius
+  #: table. It is ``None`` for a single radius, where Fiore's bound is an
+  #: absolute centre-to-centre cutoff with no surface-gap counterpart.
+  #: ``rcut`` is always populated, so prefer it (or ``as_builder_kwargs``)
+  #: when handing an estimate to the builder.
+  delta_cut: Optional[float] = None
   diagnostics: Optional[RpyParameterDiagnostics] = None
+
+  def as_builder_kwargs(self) -> dict:
+    """Builder keyword arguments implied by this estimate.
+
+    Round-trips an estimate into ``build_rpy_mobility`` or the ``simulate``
+    RPY integrators without transcribing fields by hand::
+
+        estimate = rpy.estimate_rpy_params(1e-4, box, a, N, phi)
+        init_fn, apply_fn = rpy.build_rpy_mobility(
+            space_fns, a=a, eta=eta, **estimate.as_builder_kwargs())
+
+    ``rcut`` is emitted as the absolute centre-to-centre cutoff, which means
+    the same thing for a single radius and for a table.
+    """
+    Mx, My, Mz = self.grid_shape
+    return {
+        'xi': float(self.xi),
+        'rcut': float(self.rcut),
+        'P': int(self.P),
+        'Mx': int(Mx),
+        'My': int(My),
+        'Mz': int(Mz),
+        'theta': float(self.theta),
+        'lattice_extent': int(self.lattice_extent),
+    }
 
 
 # -----------------------------------------------------------------------------
@@ -491,10 +675,13 @@ def _build_parameter_diagnostics(
 
 def estimate_rpy_params(tol: float,
                         A: jnp.ndarray,
-                        a: float,
+                        a: Union[float, Sequence[float]],
                         N: int,
                         phi: float,
                         *,
+                        species_counts: Optional[Sequence[int]] = None,
+                        a_ref: Optional[float] = None,
+                        species_rtol: float = SPECIES_RTOL,
                         xi_override: Optional[float] = None,
                         d_f: float = 3.0,
                         n_iter: int = 10,
@@ -517,29 +704,66 @@ def estimate_rpy_params(tol: float,
   constants set to unity; for dilute/underspecified cases, xi is set by
   xi * a ≈ 0.5 (Fiore 2017, Fig. 4/Table I).
 
+  For discrete polydispersity pass a table of radii as ``a``. ``a_ref``
+  optionally overrides the radius used by the xi cost heuristic; otherwise the
+  (optionally population-weighted) cubic-mean radius is used. The minimum
+  radius controls the conservative wave-space error bound, while the maximum
+  controls the global real-space neighbor cutoff.
+
   Returns:
     RpyParameterEstimate with xi/P/M/rcut/kcut/theta/m and lattice extent.
+    Feed it straight to the builder with ``**estimate.as_builder_kwargs()``.
   """
+  tuning_radius, radii_np, species_mode = _normalize_radius_table(
+      a, rtol=species_rtol)
+  if species_mode:
+    if species_counts is None:
+      weights = np.ones_like(radii_np)
+    else:
+      counts_np = np.asarray(species_counts)
+      if counts_np.shape != radii_np.shape:
+        raise ValueError('species_counts must have the same shape as a.')
+      if (not np.all(np.isfinite(counts_np)) or np.any(counts_np <= 0) or
+          np.any(counts_np != counts_np.astype(np.int64))):
+        raise ValueError('species_counts must contain positive integers.')
+      if int(np.sum(counts_np)) != int(N):
+        raise ValueError('species_counts must sum to N.')
+      weights = counts_np.astype(np.float64)
+    default_ref = float(
+        (np.sum(weights * radii_np ** 3) / np.sum(weights)) ** (1.0 / 3.0))
+    tuning_radius = default_ref if a_ref is None else _check_positive(a_ref, 'a_ref')
+    error_radius = float(np.min(radii_np))
+    max_radius = float(np.max(radii_np))
+    species_count = int(radii_np.size)
+  else:
+    if species_counts is not None or a_ref is not None:
+      raise ValueError(
+          'species_counts and a_ref need a radius table; pass a=[r0, r1, ...].')
+    error_radius = tuning_radius
+    max_radius = tuning_radius
+    species_count = 1
+
   tol, A, dim, split = _validate_estimator_inputs(
       tol,
       A,
-      a,
+      tuning_radius,
       error_split,
   )
   L_max, L_mean, sigma_min, safe_sigma = _compute_box_scales(A)
   xi = _compute_xi_candidate(
       xi_override=xi_override,
-      a=a,
+      a=tuning_radius,
       N=N,
       phi=phi,
       d_f=d_f,
       n_iter=n_iter,
       C_R=C_R,
-      C_W=C_W,
+      C_W=C_W * species_count,
   )
   eps_r, eps_w, eps_q = _compute_error_targets(tol, split)
 
-  rcut = math.sqrt(math.log(1.0 / eps_r)) / xi
+  delta_cut = math.sqrt(math.log(1.0 / eps_r)) / xi
+  rcut = 2.0 * max_radius + delta_cut if species_mode else delta_cut
   lattice_extent = int(math.ceil(2.0 * rcut / safe_sigma))
 
   if shear_vector_schedule is None:
@@ -560,7 +784,7 @@ def estimate_rpy_params(tol: float,
 
   kcut, M, theta = _compute_wave_grid_selection(
       xi=xi,
-      a=a,
+      a=error_radius,
       eps_w=eps_w,
       P=P,
       L_max=L_max,
@@ -578,10 +802,10 @@ def estimate_rpy_params(tol: float,
         eps_r=eps_r,
         eps_w=eps_w,
         eps_q=eps_q,
-        rcut=rcut,
+        rcut=delta_cut,
         kcut=kcut,
         xi=xi,
-        a=a,
+        a=error_radius,
         eps_q_est=eps_q_est,
         quadrature_lambda_max=quadrature_lambda_max,
         quadrature_safety_nodes=quadrature_safety_nodes,
@@ -604,6 +828,7 @@ def estimate_rpy_params(tol: float,
       m=float(m),
       lattice_extent=int(lattice_extent),
       diagnostics=diagnostics,
+      delta_cut=float(delta_cut) if species_mode else None,
   )
 
 
@@ -732,6 +957,8 @@ def _apply_wave_exact(
     a: float,
     xi: float,
     eta: float,
+    species: Optional[jnp.ndarray] = None,
+    species_radii: Optional[jnp.ndarray] = None,
     key_wave: Optional[jax.Array] = None,
 ) -> Tuple[jnp.ndarray, Optional[jnp.ndarray]]:
   """Exact wave-space operator and optional stochastic sample under the live box."""
@@ -754,13 +981,37 @@ def _apply_wave_exact(
       static.P_support,
       static.alpha_eff,
   )
-  force_grid = spread(forces, st, static.Mx, static.My, static.Mz)
-  force_q = fft_vec(sigma_inv * force_grid)
-  P_force_q = Pshape[..., None] * force_q
-  BP_force_q = jnp.einsum('...ij,...j->...i', Bfluid, P_force_q)
-  Uq = Pshape[..., None] * BP_force_q
-  u_grid = ifft_vec(Uq)
-  velocities = V_box * gather(u_grid, st, static.Mx, static.My, static.Mz)
+  if species is None or species_radii is None:
+    force_grid = spread(forces, st, static.Mx, static.My, static.Mz)
+    force_q = fft_vec(sigma_inv * force_grid)
+    shaped_force_q = Pshape[..., None] * force_q
+  else:
+    species = jnp.asarray(species, dtype=jnp.int32)
+    species_radii = jnp.asarray(species_radii, dtype=REAL_DTYPE)
+    shaped_force_q = jnp.zeros(
+        (static.Mx, static.My, static.Mz, 3), dtype=COMPLEX_DTYPE)
+    for species_id in range(species_radii.shape[0]):
+      member = species == species_id
+      force_grid = spread(
+          jnp.where(member[:, None], forces, 0.0), st,
+          static.Mx, static.My, static.Mz)
+      force_q = fft_vec(sigma_inv * force_grid)
+      shape_s = sinc(K * species_radii[species_id])
+      shaped_force_q = shaped_force_q + shape_s[..., None] * force_q
+  BP_force_q = jnp.einsum('...ij,...j->...i', Bfluid, shaped_force_q)
+  if species is None or species_radii is None:
+    velocities = V_box * gather(
+        ifft_vec(Pshape[..., None] * BP_force_q), st,
+        static.Mx, static.My, static.Mz)
+  else:
+    velocities = jnp.zeros_like(forces)
+    for species_id in range(species_radii.shape[0]):
+      shape_s = sinc(K * species_radii[species_id])
+      gathered = gather(
+          ifft_vec(shape_s[..., None] * BP_force_q), st,
+          static.Mx, static.My, static.Mz)
+      velocities = velocities + jnp.where(
+          (species == species_id)[:, None], V_box * gathered, 0.0)
 
   if key_wave is None:
     return velocities, None
@@ -771,9 +1022,19 @@ def _apply_wave_exact(
       (static.Mx, static.My, static.Mz, 3),
   )
   modes_q = jnp.einsum('...ij,...j->...i', Bhalf_complex, draw)
-  modes_q = Pshape[..., None] * modes_q
-  u_grid_noise = ifft_vec(modes_q)
-  vel_noise = gather(u_grid_noise, st, static.Mx, static.My, static.Mz)
+  if species is None or species_radii is None:
+    vel_noise = gather(
+        ifft_vec(Pshape[..., None] * modes_q), st,
+        static.Mx, static.My, static.Mz)
+  else:
+    vel_noise = jnp.zeros_like(forces)
+    for species_id in range(species_radii.shape[0]):
+      shape_s = sinc(K * species_radii[species_id])
+      gathered = gather(
+          ifft_vec(shape_s[..., None] * modes_q), st,
+          static.Mx, static.My, static.Mz)
+      vel_noise = vel_noise + jnp.where(
+          (species == species_id)[:, None], gathered, 0.0)
   noise_scale = jnp.sqrt(sigma_inv * static.Ngrid)
   wave_noise = noise_scale * (jnp.sqrt(V_box) * vel_noise)
   return velocities, wave_noise
@@ -907,12 +1168,11 @@ def _sample_real_space_noise(
     state_preconditioner: Optional[Preconditioner],
     mr_iters: int,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-  precond_local = state_preconditioner or identity_preconditioner()
   return sample_mr_sqrt_precond(
       key_real,
       real_state,
       positions_frac,
-      precond=precond_local,
+      precond=state_preconditioner,
       iters=mr_iters,
       return_info=True,
   )
@@ -932,7 +1192,7 @@ def _combine_brownian_noise(
 # Public mobility builder
 # -----------------------------------------------------------------------------
 def build_rpy_mobility(space_fns,
-                       a: float,
+                       a: Union[float, Sequence[float]],
                        xi: float,
                        eta: float,
                        *,
@@ -960,14 +1220,34 @@ def build_rpy_mobility(space_fns,
                        constrained: bool = False,
                        solve_tol: float = 1e-3,
                        solve_maxiter: int = 50,
-                       with_torque: bool = False):
+                       with_torque: bool = False,
+                       delta_cut: Optional[float] = None,
+                       species_rtol: float = SPECIES_RTOL):
   """Construct init/apply functions for the split-Ewald RPY mobility.
 
   Args:
     space_fns: Tuple of (displacement_fn, shift_fn) or
       (displacement_fn, shift_fn, box_fn). The box function is required for
       sheared or deformable boxes.
-    a: Particle hydrodynamic radius.
+    a: Particle hydrodynamic radius, or a one-dimensional table of distinct
+      radii for a discretely polydisperse suspension. A table costs one set of
+      wave-space FFTs per entry, so the wave-space work grows roughly linearly
+      in its length; its maximum sets the global neighbor-list radius. Which
+      particle has which radius is supplied to ``init_fn``, either as
+      per-particle ``radii`` or as integer ``species`` labels. Radii tables
+      are UF-only: ``use_stresslet``, ``constrained`` and ``with_torque``
+      remain monodisperse. Note that a table changes the *default* cutoff to
+      gap semantics (see ``delta_cut``), so ``a=[r]`` and ``a=r`` agree only
+      when a cutoff is given explicitly; pass ``rcut`` or ``delta_cut`` to
+      compare the two paths.
+    delta_cut: Surface-gap real-space cutoff, mutually exclusive with
+      ``rcut``. The global neighbor radius becomes ``2*max(a) + delta_cut``
+      and each pair is additionally filtered at ``a_i + a_j + delta_cut``.
+      This is the size-ratio-aware knob and is the default for a radius
+      table; ``rcut`` remains available in both modes as an absolute
+      centre-to-centre cutoff with no per-pair filtering.
+    species_rtol: Relative tolerance used to match per-particle ``radii``
+      passed to ``init_fn`` against the declared table.
     xi: Ewald splitting parameter. Must be positive; xi * a ≈ 0.5 is a good
       starting point (Fiore 2017, Table I).
     eta: Solvent dynamic viscosity.
@@ -976,7 +1256,8 @@ def build_rpy_mobility(space_fns,
     P: Quadrature support (number of grid points per particle in each
       dimension for spreading/interpolation). Defaults to 16.
     Mgrid: Uniform FFT grid size in all dimensions. Overridden by per-axis
-      Mx/My/Mz if provided.
+      Mx/My/Mz if provided. The resolved FFT dimensions must be equal;
+      rectangular or sheared physical boxes remain supported.
     Mx: FFT grid size along x. Overrides Mgrid for this axis.
     My: FFT grid size along y. Overrides Mgrid for this axis.
     Mz: FFT grid size along z. Overrides Mgrid for this axis.
@@ -1034,7 +1315,8 @@ def build_rpy_mobility(space_fns,
   Returns:
     A tuple ``(init_fn, apply_fn)`` where:
 
-    **init_fn(positions_frac, *, wave_state=None, **kwargs) -> RpyState**
+    **init_fn(positions_frac, *, radii=None, species=None,
+    wave_state=None, **kwargs) -> RpyState**
       Build the initial mobility state (neighbor list + wave-space arrays)
       for a given configuration. Keyword arguments such as ``gamma_xy`` or
       ``shear=(γ_xy, γ_xz, γ_yz)`` are forwarded to set the current box
@@ -1099,8 +1381,43 @@ def build_rpy_mobility(space_fns,
 
   # -- Validate inputs and unpack space functions ---------------------------
   xi = _check_xi(xi)
-  a = _check_positive(a, 'a')
   eta = _check_positive(eta, 'eta')
+  a, species_table, species_mode = _normalize_radius_table(a, rtol=species_rtol)
+  if species_mode:
+    if use_stresslet or constrained or with_torque:
+      raise ValueError(
+          'A radius table is supported only for the UF mobility; the '
+          'stresslet, constrained and torque paths are monodisperse. Pass a '
+          'scalar a.')
+    species_radii_arr = jnp.asarray(species_table, dtype=REAL_DTYPE)
+    n_species = int(species_table.size)
+    a_max = float(np.max(species_table))
+  else:
+    species_radii_arr = None
+    n_species = 1
+    a_max = a
+
+  # rcut is an absolute centre-to-centre cutoff; delta_cut is a surface gap.
+  # Both mean the same thing for a scalar radius and for a table.
+  if rcut is not None and delta_cut is not None:
+    raise ValueError('Specify only one of rcut and delta_cut.')
+  if delta_cut is not None:
+    delta_cut = _check_positive(delta_cut, 'delta_cut')
+    rcut_value = 2.0 * a_max + delta_cut
+  elif rcut is not None:
+    rcut_value = _resolve_rcut(xi, rcut)
+    if species_mode and rcut_value <= 2.0 * a_max:
+      raise ValueError(
+          f'rcut={rcut_value} is not larger than the largest pair diameter '
+          f'2*max(a)={2.0 * a_max}, so no pair of the largest species could '
+          f'ever interact. Raise rcut, or use delta_cut to set a surface gap.')
+  elif species_mode:
+    # Default to gap semantics for a table: a single absolute cutoff would be
+    # a different number of surface gaps for each size ratio.
+    delta_cut = _resolve_rcut(xi, None)
+    rcut_value = 2.0 * a_max + delta_cut
+  else:
+    rcut_value = _resolve_rcut(xi, None)
 
   if constrained and not use_stresslet:
     raise ValueError('constrained=True requires use_stresslet=True '
@@ -1116,8 +1433,6 @@ def build_rpy_mobility(space_fns,
   has_box_fn = box_fn is not None
 
   # -- Build real-space operator (neighbor list + pairwise RPY) -------------
-  rcut_value = _resolve_rcut(xi, rcut)
-
   real_builder = build_Mr_grand_apply if use_stresslet else build_Mr_apply
   Mr_init, Mr_apply = real_builder(
       space_fns,
@@ -1135,17 +1450,14 @@ def build_rpy_mobility(space_fns,
       lattice_extra=lattice_extra,
       box_jump_threshold=box_jump_threshold,
       real_space_mode=real_space_mode,
+      **({} if use_stresslet else {'delta_cut': delta_cut}),
   )
 
   # -- Resolve wave-space grid, preconditioner, and static factors ---------
   Mx_, My_, Mz_, P_ = _resolve_wave_grid(Mgrid, Mx, My, Mz, P)
   theta_ = theta
-  precond = _resolve_preconditioner(
-      preconditioner,
-      a=a,
-      xi=xi,
-      eta=eta,
-  )
+  precond = (_resolve_preconditioner(preconditioner, a=a, xi=xi, eta=eta)
+             if not species_mode else preconditioner)
   # Pre-compute static quadrature weights and deconvolution filter
   # (Eq. 16/20); these are reused for every live-box wave evaluation.
   wave_static = _prepare_wave_static_factors(
@@ -1158,8 +1470,21 @@ def build_rpy_mobility(space_fns,
   )
 
   # -- Wave-state factory (rebuilt per box for exact deformed mobility) -----
-  def _build_wave_state_for_box(box_matrix: jnp.ndarray) -> WaveSpaceState:
+  def _build_wave_state_for_box(
+      box_matrix: jnp.ndarray,
+      species=None,
+      species_radii=None,
+  ) -> WaveSpaceState:
+    if species_mode and (species is None or species_radii is None):
+      # Falling through with species=None would silently rebuild a
+      # monodisperse shape factor at species_radii[0]. Fail loudly instead:
+      # every polydisperse rebuild must carry the labels forward.
+      raise ValueError(
+          'Polydisperse wave states must be rebuilt with their species '
+          'labels and radii; got species=None.')
     if use_stresslet:
+      # Grand path: polydisperse radii are rejected in the builder, so
+      # species is always None here.
       return build_Mw_grand_state(
           box_matrix,
           a,
@@ -1186,12 +1511,42 @@ def build_rpy_mobility(space_fns,
         fractional_coordinates=True,
         attach_sqrt=include_brownian,
         attach_fused=include_brownian,
+        species=species,
+        species_radii=species_radii,
     )
 
   # -- init_fn: allocate neighbor list and wave-space arrays ---------------
-  def init_fn(positions_frac, *, wave_state: Optional[WaveSpaceState] = None,
-              **kwargs):
+  def init_fn(positions_frac, *, radii=None, species=None,
+              wave_state: Optional[WaveSpaceState] = None, **kwargs):
     positions_frac = jnp.asarray(positions_frac)
+    n_particles = int(positions_frac.shape[0])
+    if species_mode:
+      if radii is not None and species is not None:
+        raise ValueError('Specify only one of radii and species.')
+      if radii is not None:
+        species_np = _species_from_declared_table(
+            radii, species_table, n_particles, rtol=species_rtol)
+      elif species is not None:
+        species_np = _validate_species_labels(species, n_particles, n_species)
+      elif n_species == 1:
+        species_np = np.zeros((n_particles,), dtype=np.int32)
+      else:
+        raise ValueError(
+            'A polydisperse init_fn needs to know which particle has which '
+            'radius: pass per-particle radii as radii=..., or integer labels '
+            'into the radius table as species=... .')
+      _warn_unused_species(species_np, n_species)
+      species_arr = jnp.asarray(species_np, dtype=jnp.int32)
+      radii_arr = species_radii_arr[species_arr]
+      species_radii_state = species_radii_arr
+    else:
+      if radii is not None or species is not None:
+        raise ValueError(
+            'radii/species need a polydisperse radius table; build the '
+            'mobility with a=[r0, r1, ...] instead of a scalar a.')
+      radii_arr = jnp.full((n_particles,), a, dtype=REAL_DTYPE)
+      species_arr = None
+      species_radii_state = None
     dim = int(positions_frac.shape[1])
     combined_kwargs = _normalize_runtime_shear_kwargs(kwargs, dim)
     active_box = current_box_matrix(displacement_fn, box_fn, dim, **combined_kwargs)
@@ -1208,15 +1563,31 @@ def build_rpy_mobility(space_fns,
           stacklevel=2,
       )
 
-    real_state = Mr_init(positions_frac, **combined_kwargs)
+    if use_stresslet:
+      real_state = Mr_init(positions_frac, **combined_kwargs)
+    else:
+      real_state = Mr_init(positions_frac, radii=radii_arr, **combined_kwargs)
 
     if wave_state is None:
-      wave_state = _build_wave_state_for_box(active_box)
+      wave_state = _build_wave_state_for_box(
+          active_box, species=species_arr, species_radii=species_radii_state)
+    elif species_mode:
+      wave_state = WaveSpaceState(
+          params=wave_state.params,
+          modes=wave_state.modes,
+          species=species_arr,
+          species_radii=species_radii_state,
+          apply_fn=wave_state.apply_fn,
+          sqrt_fn=wave_state.sqrt_fn,
+          fused_fn=wave_state.fused_fn,
+      )
+
+    state_precond = precond
 
     return RpyState(
         real=real_state,
         wave=wave_state,
-        preconditioner=precond,
+        preconditioner=state_precond,
     )
 
   def _resolve_current_box(dim: int, combined_kwargs) -> Optional[jnp.ndarray]:
@@ -1282,17 +1653,23 @@ def build_rpy_mobility(space_fns,
           a=a,
           xi=xi,
           eta=eta,
+          species=wave_state.species,
+          species_radii=wave_state.species_radii,
           key_wave=key_wave,
       )
       if not isinstance(current_box, jax_core.Tracer):
-        wave_state = _build_wave_state_for_box(current_box)
+        wave_state = _build_wave_state_for_box(
+            current_box, species=wave_state.species,
+            species_radii=wave_state.species_radii)
       return Uw, wave_noise, wave_state
 
     # Static-box deterministic-only path.
     if key_wave is None:
       if wave_state.apply_fn is None:
         raise ValueError('wave-space operator missing from state; run init_fn first.')
-      return wave_state.apply_fn(positions_frac, forces), None, wave_state
+      return wave_state.apply_fn(
+          positions_frac, forces, species=wave_state.species,
+          species_radii=wave_state.species_radii), None, wave_state
 
     # Static-box stochastic path: prefer fused deterministic+stochastic wave call.
     if wave_state.fused_fn is not None:
@@ -1300,6 +1677,8 @@ def build_rpy_mobility(space_fns,
           key_wave,
           positions_frac,
           forces,
+          species=wave_state.species,
+          species_radii=wave_state.species_radii,
       )
       return Uw, wave_noise, wave_state
 
@@ -1308,8 +1687,12 @@ def build_rpy_mobility(space_fns,
       raise ValueError('wave-space operator missing from state; run init_fn first.')
     if wave_state.sqrt_fn is None:
       raise ValueError('wave-space sampler missing from state; run init_fn first.')
-    Uw = wave_state.apply_fn(positions_frac, forces)
-    wave_noise = wave_state.sqrt_fn(key_wave, positions_frac)
+    Uw = wave_state.apply_fn(
+        positions_frac, forces, species=wave_state.species,
+        species_radii=wave_state.species_radii)
+    wave_noise = wave_state.sqrt_fn(
+        key_wave, positions_frac, species=wave_state.species,
+        species_radii=wave_state.species_radii)
     return Uw, wave_noise, wave_state
 
   def _apply_wave_components_grand(
@@ -1741,7 +2124,9 @@ def brownian_increment(key: jax.Array,
   )
   if state.wave.sqrt_fn is None:
     raise ValueError('wave-space sampler missing; rebuild with include_brownian=True.')
-  wave_sample_real = state.wave.sqrt_fn(key_wave, positions_frac)
+  wave_sample_real = state.wave.sqrt_fn(
+      key_wave, positions_frac, species=state.wave.species,
+      species_radii=state.wave.species_radii)
   return _combine_brownian_noise(
       real_noise=real_sample_real,
       wave_noise=wave_sample_real,

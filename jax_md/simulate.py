@@ -1572,7 +1572,8 @@ class ShearedRPYState:
 def _build_rpy_operator_with_brownian(
     *,
     space_fns: Tuple[Callable, ...],
-    a: float,
+    a: Union[float, Sequence[float]],
+    delta_cut: Optional[float],
     xi: float,
     eta: float,
     rcut: Optional[float],
@@ -1617,6 +1618,7 @@ def _build_rpy_operator_with_brownian(
       box_jump_threshold=box_jump_threshold,
       real_space_mode=real_space_mode,
       real_space_first=real_space_first,
+      delta_cut=delta_cut,
   )
   apply_with_brownian = getattr(rpy_apply, 'with_brownian', None)
   if apply_with_brownian is None:
@@ -1747,7 +1749,8 @@ def rpy(space_fns: Tuple[Callable, ...],
         dt: float,
         kT: float,
         *,
-        a: float,
+        a: Union[float, Sequence[float]],
+        delta_cut: Optional[float] = None,
         xi: float,
         eta: float,
         rcut: Optional[float] = None,
@@ -1769,7 +1772,12 @@ def rpy(space_fns: Tuple[Callable, ...],
         real_space_mode: str = 'auto',
         mr_iters: int = 10,
         real_space_first: bool = True) -> Simulator:
-  """Brownian dynamics with hydrodynamic interactions via Spectral Ewald."""
+  """Brownian dynamics with hydrodynamic interactions via Spectral Ewald.
+
+  Discretely polydisperse UF dynamics passes a table of radii as ``a``; the
+  returned initializer then takes per-particle ``radii=`` (matched against
+  that table) or integer ``species=`` labels.
+  """
   if len(space_fns) < 2:
     raise ValueError("space_fns must contain displacement and shift functions.")
 
@@ -1780,6 +1788,7 @@ def rpy(space_fns: Tuple[Callable, ...],
   rpy_init, apply_with_brownian = _build_rpy_operator_with_brownian(
       space_fns=space_fns,
       a=a,
+      delta_cut=delta_cut,
       xi=xi,
       eta=eta,
       rcut=rcut,
@@ -1802,9 +1811,10 @@ def rpy(space_fns: Tuple[Callable, ...],
       real_space_first=real_space_first,
   )
 
-  def init_fn(key, R, **kwargs):
+  def init_fn(key, R, *, radii=None, species=None, **kwargs):
     integrator_position = jnp.asarray(R)
-    rpy_state = rpy_init(integrator_position, **kwargs)
+    rpy_state = rpy_init(
+        integrator_position, radii=radii, species=species, **kwargs)
     box_matrix = rpy_state.real.box_matrix
     real_position = space.transform(box_matrix, integrator_position)
     return RPYState(real_position=real_position,
@@ -1859,7 +1869,8 @@ def rpy_with_shear(space_fns: Tuple[Callable, ...],
                    dt: float,
                    kT: float,
                    *,
-                   a: float,
+                   a: Union[float, Sequence[float]],
+                   delta_cut: Optional[float] = None,
                    xi: float,
                    eta: float,
                    shear_vector_schedule: Optional[Callable[[Array], Sequence[Array]]],
@@ -1890,6 +1901,10 @@ def rpy_with_shear(space_fns: Tuple[Callable, ...],
   callable with `rheo.make_pairwise_stress_fn` and evaluate it externally if
   required. Runtime time is step-based with
   `state.time = t0 + state.step * dt`.
+
+  Discretely polydisperse UF dynamics follows :func:`rpy`: pass a table of
+  radii as ``a`` and per-particle ``radii=`` or ``species=`` to the returned
+  initializer.
   """
   if len(space_fns) < 3:
     raise ValueError(
@@ -1910,6 +1925,7 @@ def rpy_with_shear(space_fns: Tuple[Callable, ...],
   rpy_init, apply_with_brownian = _build_rpy_operator_with_brownian(
       space_fns=space_fns,
       a=a,
+      delta_cut=delta_cut,
       xi=xi,
       eta=eta,
       rcut=rcut,
@@ -1935,12 +1951,15 @@ def rpy_with_shear(space_fns: Tuple[Callable, ...],
   def init_fn(key, R, **kwargs):
     integrator_position = jnp.asarray(R)
     shear_kwargs = dict(kwargs)
+    radii = shear_kwargs.pop('radii', None)
+    species = shear_kwargs.pop('species', None)
 
     curr_xy, curr_xz, curr_yz = _init_reduced_shear(
         sf_xy, sf_xz, sf_yz, t0, dim, remap)
     shear_kwargs.update(_shear_kwargs_from_dim(dim, curr_xy, curr_xz, curr_yz))
 
-    rpy_state = rpy_init(integrator_position, **shear_kwargs)
+    rpy_state = rpy_init(
+        integrator_position, radii=radii, species=species, **shear_kwargs)
     F0 = force_fn(integrator_position, **shear_kwargs)
 
     if fractional_coordinates:
@@ -2151,6 +2170,8 @@ def _resolve_constrained_ewald_params(
       theta if theta is not None else float(est.theta),
       lattice_extent if lattice_extent is not None else int(est.lattice_extent),
   )
+
+
 
 
 def _build_constrained_brownian_stepper(

@@ -97,6 +97,7 @@ from jax_md.hydro.rpy_wave import WaveSpaceParams, WaveSpaceState
 from jax_md.hydro.rpy import (
     build_rpy_mobility,
     estimate_rpy_params,
+    species_from_radii,
     RpyParameterEstimate,
     RpyParameterDiagnostics,
     RpyState,
@@ -145,6 +146,7 @@ __all__ = [
     # Mobility builders and parameter estimation.
     'build_rpy_mobility',
     'estimate_rpy_params',
+    'species_from_radii',
     'brownian_increment',
     # State and diagnostic containers.
     'RpyState',
