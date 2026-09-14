@@ -2565,6 +2565,8 @@ class StokesianDynamicsState:
   `hydro.stresslet_to_couplet`). `saddle_x0` is the previous step's saddle
   solution `(moments (N, 11), velocities (N, 6))`, threaded as the next
   solve's GMRES warm start (convergence-only). `time = t0 + step * dt`.
+  `diagnostics` stores scalar acceptance/failure flags and numerical residuals;
+  a failed step retains the physical state and latches `halted`.
   """
   real_position: Array
   positions: Array
@@ -2574,6 +2576,7 @@ class StokesianDynamicsState:
   rng: Array
   step: int
   time: float
+  diagnostics: Any
 
 
 @dataclasses.dataclass
@@ -2598,6 +2601,31 @@ class ShearedSDState:
   rng: Array
   step: int
   time: float
+  diagnostics: Any
+
+
+@jit
+def _sd_finish_attempt(previous, candidate, diagnostics):
+  """Commit all physical state together, or retain it on numerical failure.
+
+  Retaining the RNG avoids resampling rejected Brownian increments. Under
+  shear the rollback also retains the original box, remap, and physical time.
+  A halted state is latched: subsequent calls preserve its first failure.
+  """
+  diagnostics = dict(diagnostics)
+  diagnostics['ever_failed'] |= previous.diagnostics['ever_failed']
+  chosen = lax.cond(diagnostics['accepted'], lambda: candidate,
+                    lambda: previous)
+  return dataclasses.replace(chosen, diagnostics=diagnostics)
+
+
+def _sd_halt_guard(attempt_fn):
+  """Skip all numerical work after the first failed attempt, also inside scan."""
+  @jit
+  def guarded(state, **kwargs):
+    return lax.cond(state.diagnostics['halted'], lambda s: s,
+                    lambda s: attempt_fn(s, **kwargs), state)
+  return guarded
 
 
 def _sd_real_position(positions_frac, sd_state, fractional_coordinates,
@@ -2677,6 +2705,10 @@ def sd(space_fns: Tuple[Callable, ...],
 
   Returns `(init_fn, apply_fn)`; `apply_fn(state)` advances one step.  The
   hydrodynamic stresslet is at `state.stresslet`.
+  A numerical failure freezes the entire physical state, including RNG and time,
+  and latches `state.diagnostics['halted']`. This is not a Python exception: inspect
+  diagnostics after execution. There is no bypass. See the SD guide for
+  failure-code bits and recovery guidance.
   """
   if len(space_fns) < 2:
     raise ValueError("space_fns must contain displacement and shift functions.")
@@ -2704,7 +2736,8 @@ def sd(space_fns: Tuple[Callable, ...],
         stresslet=jnp.zeros((q.shape[0], 5), dtype=q.dtype),
         saddle_x0=(jnp.zeros((q.shape[0], 11), dtype=q.dtype),
                    jnp.zeros((q.shape[0], 6), dtype=q.dtype)),
-        rng=key, step=jnp.array(0, dtype=jnp.int32), time=t0)
+        rng=key, step=jnp.array(0, dtype=jnp.int32), time=t0,
+        diagnostics=hydro_sd.initial_step_diagnostics())
 
   def apply_fn(state, **kwargs):
     step_kwargs = dict(kwargs)
@@ -2720,12 +2753,14 @@ def sd(space_fns: Tuple[Callable, ...],
         x0=state.saddle_x0)
     next_sd = info['next_state']
     real_position = _sd_real_position(q_new, next_sd, fractional_coordinates)
-    return StokesianDynamicsState(
+    candidate = StokesianDynamicsState(
         real_position=real_position, positions=q_new, sd_state=next_sd,
         stresslet=S5, saddle_x0=info['x0'], rng=key, step=next_step,
-        time=time_next)
+        time=time_next, diagnostics=state.diagnostics)
+    return _sd_finish_attempt(
+        state, candidate, info['diagnostics'])
 
-  return init_fn, apply_fn
+  return init_fn, _sd_halt_guard(apply_fn)
 
 
 def sd_with_shear(
@@ -2780,7 +2815,11 @@ def sd_with_shear(
 
   Returns `(init_fn, apply_fn)`; `apply_fn(state)` advances one step.  The
   hydrodynamic stresslet is at `state.stresslet`; neighbor-list overflow is
-  observable at `state.sd_state.rpy.real.neighbors.did_buffer_overflow`.
+  observable in `state.diagnostics`, along with solve and sampler failures.
+  Numerical failure retains the entire previous state,
+  including the shear remap, box, RNG and physical time. Inspect
+  `state.diagnostics['halted']` after execution; no Python exception is raised.
+  There is no bypass or automatic retry.
   """
   if len(space_fns) < 3:
     raise ValueError(
@@ -2829,7 +2868,8 @@ def sd_with_shear(
         saddle_x0=(jnp.zeros((q.shape[0], 11), dtype=q.dtype),
                    jnp.zeros((q.shape[0], 6), dtype=q.dtype)),
         omega_inf=jnp.zeros((3,), dtype=q.dtype),
-        rng=key, step=jnp.array(0, dtype=jnp.int32), time=t0)
+        rng=key, step=jnp.array(0, dtype=jnp.int32), time=t0,
+        diagnostics=hydro_sd.initial_step_diagnostics())
 
   def apply_fn(state, **kwargs):
     step_kwargs = dict(kwargs)
@@ -2864,14 +2904,16 @@ def sd_with_shear(
                                           curr_yz)
     real_position = _sd_real_position(q_new, next_sd, fractional_coordinates,
                                       box)
-    return ShearedSDState(
+    candidate = ShearedSDState(
         real_position=real_position, positions=q_new, sd_state=next_sd,
         stresslet=S5, stresslet_main=info['S5_main'],
         stresslet_brownian_drift=info['S5_drift'],
         saddle_x0=info['x0'], omega_inf=info['Omega_inf'][0],
-        rng=key, step=next_step, time=time_next)
+        rng=key, step=next_step, time=time_next, diagnostics=state.diagnostics)
+    return _sd_finish_attempt(
+        state, candidate, info['diagnostics'])
 
-  return init_fn, apply_fn
+  return init_fn, _sd_halt_guard(apply_fn)
 
 
 """Experimental Simulations.

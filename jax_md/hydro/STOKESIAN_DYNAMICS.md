@@ -1098,8 +1098,72 @@ with `return_residual=True` (the default) therefore reports
 
 and prints a warning when the solve returns unconverged. `info['gmres_info']`
 is jax's own flag and is 0 unless the solution is NaN — it is not a
-convergence signal. The RFD displaced solves run to a fixed truncated budget
-by design and pass `return_residual=False`, so they stay silent.
+convergence signal. The RFD displaced solves retain their bounded budget but
+now report both true residuals and participate in the step failure policy.
+
+### Failed steps and persistent diagnostics
+
+The Brownian step and both public SD integrators always halt on failure; there
+is no `failure_policy` bypass. Main-solve and drift true-residual checks are
+mandatory, even if an older caller passes `return_residual=False`. The step also
+checks the real-space far-field Lanczos stopping verdict, the near-field
+sampler verdict, non-finite outputs, and both real-space and lubrication
+neighbor-list overflow flags at the input and proposed output configurations.
+
+At the low-level step, `info['diagnostics']['accepted']` determines whether the
+proposal was accepted. On failure, returned positions, `next_state`, and `x0`
+retain their input values. Returned stresslet/velocity diagnostics describe the
+failed attempt and must not be used as accepted observables.
+`info['proposed_positions']` preserves the unaccepted proposal for debugging.
+
+At the public `simulate.sd` / `simulate.sd_with_shear` level, the entire physical
+state is retained: positions, Cartesian positions, neighbor state, stresslets,
+warm start, RNG, time, and step count. Under shear this also rolls back the
+proposed remap and box update. The failure is latched in `state.diagnostics`;
+later calls skip numerical work and retain the first failed state and its
+diagnostics. This is a
+JAX-compatible state halt, **not a Python exception**. A fixed-length scan can
+therefore contain repeated frozen states after a failure; check diagnostics
+before using its output as a trajectory.
+
+```python
+state = apply_fn(state)
+if bool(state.diagnostics['halted']):  # host-side inspection, outside jit
+  raise RuntimeError(f"SD step failed: {state.diagnostics}")
+```
+
+No automatic timestep retry or fresh-noise resampling is performed. Investigate
+the failure and restart from a valid checkpoint with corrected solver settings
+or rebuilt neighbor capacity; do not repeatedly discard unfavorable Gaussian
+draws. For debugging, inspect the failed proposal's low-level `info` rather
+than advancing the public integrator through the failure. The far-field wave
+sampler cache is prepared during initialization so the first public apply can
+run directly inside `jit` or `lax.scan`.
+
+Persistent diagnostics have a fixed scalar-only structure suitable for JAX
+scan carries: `attempted`, `accepted`, `failed`, `ever_failed`, `halted`,
+`residuals_checked`, individual convergence/overflow flags, main and drift
+relative residuals, and far-/near-field iteration counts and relative iterate
+changes. Before the first attempt, residuals are NaN and `attempted=False`.
+Analytic near-field sampling has zero iterations. Far-field convergence is
+still only the existing Lanczos stopping-rule verdict, **not an error bound**.
+Raw far-field sampler diagnostics are also available at `info['far_field']`.
+
+`failure_code` is a bit mask; multiple causes can be present:
+
+| Bit value | Meaning |
+| ---: | --- |
+| 1 | Far-field square-root stopping criterion not met |
+| 2 | Near-field sampler failure |
+| 4 | Main true-residual criterion not met |
+| 8 | Drift true-residual criterion not met |
+| 16 | Real-space neighbor-list overflow |
+| 32 | Near-field neighbor-list overflow |
+| 64 | Non-finite input, sampled force, slip, solution, stresslet, or proposed position |
+
+At zero temperature, unused thermal convergence verdicts do not reject a
+finite deterministic step. This policy does not change the far-field algorithm,
+solver tolerances, or the physical discretization.
 
 A non-convergence warning on a contact-rich configuration usually indicates
 saddle conditioning rather than an exhausted budget: with no small-gap clamp

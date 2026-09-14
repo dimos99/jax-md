@@ -216,7 +216,8 @@ def _resolve_rfd_epsilon(rfd_epsilon, gmres_tol, a):
 # ---------------------------------------------------------------------------
 def make_far_field_slip_sampler(solve_fn, state, positions, kT, dt, *,
                                 mr_iters=50, lanczos_tol=1e-3, precond=None,
-                                wave_sqrt=None, current_box=None):
+                                wave_sqrt=None, current_box=None,
+                                return_info=False):
   """Build a jitted far-field slip sampler ``sampler(key) -> U_B_flat (N,11)``.
 
   ``Cov(U_B_flat) = (2kT/dt) M_grand`` -- the slip *velocity* in the flat-11
@@ -235,6 +236,8 @@ def make_far_field_slip_sampler(solve_fn, state, positions, kT, dt, *,
   deformed-box noise (``_sample_wave_grand_noise`` rebuilds the screened k-modes)
   rather than the cached static sampler's position-remap-only path, which keeps
   the base-box modes and is wrong under shear.  ``None`` -> static box.
+  ``return_info=True`` returns ``(slip, info)`` with the real-space Lanczos
+  iteration count, relative iterate change, and stopping-rule verdict.
   """
   positions = jnp.asarray(positions, dtype=REAL_DTYPE)
   if precond is None:
@@ -263,8 +266,9 @@ def make_far_field_slip_sampler(solve_fn, state, positions, kT, dt, *,
 
   @jax.jit
   def sampler(key):
-    U_B, D_B, _info = slip_sampler(key)
-    return grand_to_flat(U_B, D_B)
+    U_B, D_B, info = slip_sampler(key)
+    slip = grand_to_flat(U_B, D_B)
+    return (slip, info) if return_info else slip
 
   return sampler
 
@@ -274,8 +278,8 @@ def far_field_slip(solve_fn, state, positions, kT, dt, key, *,
   """Convenience single draw of the far-field slip ``U_B_flat`` ``(N,11)``."""
   sampler = make_far_field_slip_sampler(
       solve_fn, state, positions, kT, dt,
-      mr_iters=mr_iters, lanczos_tol=lanczos_tol)
-  return sampler(key), {}
+      mr_iters=mr_iters, lanczos_tol=lanczos_tol, return_info=True)
+  return sampler(key)
 
 
 # ---------------------------------------------------------------------------
@@ -283,7 +287,7 @@ def far_field_slip(solve_fn, state, positions, kT, dt, key, *,
 # ---------------------------------------------------------------------------
 def make_nearfield_brownian_sampler(solve_fn, state, positions, kT, dt, *,
                                     preconditioned=True, iters=20, tol=1e-3,
-                                    prepared=None, method=None):
+                                    prepared=None, method=None, return_info=False):
   """Sample the lubrication force with covariance ``(2kT/dt) R^nf_FU``.
 
   The default uses analytic independent pair factors (Fiore & Swan 2019,
@@ -296,6 +300,8 @@ def make_nearfield_brownian_sampler(solve_fn, state, positions, kT, dt, *,
   ``prepared`` must describe these positions and the live box. Different
   neighbor layouts may produce different individual draws but the same
   covariance. Fixed-layout RNG replay is deterministic.
+  ``return_info=True`` adds convergence, relative-change, and iteration-count
+  diagnostics. The analytic method reports zero iterations and checks finiteness.
   """
   if method is None:
     method = 'pair' if preconditioned else 'lanczos'
@@ -304,7 +310,7 @@ def make_nearfield_brownian_sampler(solve_fn, state, positions, kT, dt, *,
   if method == 'lanczos':
     return _make_lanczos_nearfield_brownian_sampler(
         solve_fn, state, positions, kT, dt, preconditioned=preconditioned,
-        iters=iters, tol=tol, prepared=prepared)
+        iters=iters, tol=tol, prepared=prepared, return_info=return_info)
   if prepared is None:
     prepared = solve_fn.nf_apply.prepare(state.nf, positions)
   coefficients = pair_sqrt_coefficients(prepared.pair_fu_scalars)
@@ -314,14 +320,18 @@ def make_nearfield_brownian_sampler(solve_fn, state, positions, kT, dt, *,
   def sampler(key):
     noise = jax.random.normal(
         key, (prepared.pair_receivers.shape[0], 4, 3), dtype=REAL_DTYPE)
-    return scale * apply_pair_noise(prepared, coefficients, noise)
+    force = scale * apply_pair_noise(prepared, coefficients, noise)
+    info = {'converged': jnp.all(jnp.isfinite(force)),
+            'rel_change': jnp.asarray(0.0, REAL_DTYPE),
+            'iters': jnp.asarray(0, jnp.int32)}
+    return (force, info) if return_info else force
 
   return sampler
 
 
 def _make_lanczos_nearfield_brownian_sampler(
     solve_fn, state, positions, kT, dt, *,
-    preconditioned=True, iters=20, tol=1e-3, prepared=None):
+    preconditioned=True, iters=20, tol=1e-3, prepared=None, return_info=False):
   """Build a jitted sampler ``F^B_nf ~ N(0, (2kT/dt) R^nf_FU)`` ``(N,6)``.
 
   Returns ``sampler(key) -> F (N,6)``.  The square root runs under ``jit`` so a
@@ -359,9 +369,11 @@ def _make_lanczos_nearfield_brownian_sampler(
     @jax.jit
     def sampler(key):
       noise = jax.random.normal(key, (N, 6), dtype=REAL_DTYPE)
-      half = lanczos_sqrt_mv(lambda _p, x: rnf_FU(x), None, noise,
-                             iters=iters, tol=tol, return_info=True)[0]
-      return scale * half
+      half, change, count, ok = lanczos_sqrt_mv(
+          lambda _p, x: rnf_FU(x), None, noise,
+          iters=iters, tol=tol, return_info=True)
+      info = {'converged': ok, 'rel_change': change, 'iters': count}
+      return (scale * half, info) if return_info else scale * half
     return sampler
 
   # -- On-device Jacobi (diagonal) preconditioner pieces (built once) --------
@@ -395,11 +407,13 @@ def _make_lanczos_nearfield_brownian_sampler(
   @jax.jit
   def sampler(key):
     noise = jax.random.normal(key, (6 * N,), dtype=REAL_DTYPE)
-    z = lanczos_sqrt_mv(apc, None, noise, iters=iters, tol=tol,
-                        return_info=True)[0]
+    z, change, count, ok = lanczos_sqrt_mv(
+        apc, None, noise, iters=iters, tol=tol, return_info=True)
     # Unwind: F = sqrt(c) * Proj * D * z.  Cov(F) = c * Proj (R+Shift) Proj
     # = c * R^nf_FU exactly (Proj annihilates the Shift rows; R vanishes there).
-    return scale * (proj * D * z).reshape(N, 6)
+    force = scale * (proj * D * z).reshape(N, 6)
+    info = {'converged': ok, 'rel_change': change, 'iters': count}
+    return (force, info) if return_info else force
 
   return sampler
 
@@ -458,7 +472,7 @@ def rfd_drift(solve_fn, state, positions, key, *, eps, kT, shift_fn,
               atol=1e-8, atol2=None, step_kwargs=None,
               gmres_restart=None, gmres_maxiter=None,
               gmres_solve_method='batched',
-              return_stresslet=False):
+              return_stresslet=False, return_info=False):
   """Random-finite-difference estimate of ``kT div R_FU^{-1}`` as a velocity.
 
   Two displaced saddle solves at ``q +/- (eps/2) dq`` with the fixed RHS
@@ -511,7 +525,8 @@ def rfd_drift(solve_fn, state, positions, key, *, eps, kT, shift_fn,
   ``'incremental'`` is the safer choice for a warm-started solve.
 
   Returns ``U_drift (N, 6)``, or ``(U_drift, S5_drift (N, 5))`` when
-  ``return_stresslet=True``.
+  ``return_stresslet=True``. ``return_info=True`` appends true-residual
+  diagnostics for both displaced solves (response=plus, tangent=minus).
   """
   step_kwargs = step_kwargs or {}
   atol2 = atol if atol2 is None else atol2
@@ -531,20 +546,25 @@ def rfd_drift(solve_fn, state, positions, key, *, eps, kT, shift_fn,
       state, q_plus, extra_force=dq6, tol=0.0, atol=atol,
       gmres_restart=gmres_restart, gmres_maxiter=gmres_maxiter,
       gmres_solve_method=gmres_solve_method,
-      return_stresslet=return_stresslet, return_residual=False, **step_kwargs)
+      return_stresslet=return_stresslet, return_residual=return_info, **step_kwargs)
   x0 = (q11p, jnp.concatenate([Up, Op], axis=-1))          # warm start
   Um, Om, s5m, _q11m, _im = solve_fn(
       state, q_minus, extra_force=dq6, x0=x0, tol=0.0, atol=atol2,
       gmres_restart=gmres_restart, gmres_maxiter=gmres_maxiter,
       gmres_solve_method=gmres_solve_method,
-      return_stresslet=return_stresslet, return_residual=False, **step_kwargs)
+      return_stresslet=return_stresslet, return_residual=return_info, **step_kwargs)
 
   U_plus = jnp.concatenate([Up, Op], axis=-1)
   U_minus = jnp.concatenate([Um, Om], axis=-1)
   U_drift = (kT / eps) * (U_plus - U_minus)
+  out = (U_drift,)
   if return_stresslet:
-    return U_drift, (kT / eps) * (s5p - s5m)
-  return U_drift
+    out += ((kT / eps) * (s5p - s5m),)
+  if return_info:
+    out += ({'converged': _ip['converged'] & _im['converged'],
+             'response_rel_residual': _ip['rel_residual'],
+             'tangent_rel_residual': _im['rel_residual']},)
+  return out[0] if len(out) == 1 else out
 
 
 def _sd_coordinate_velocity(U_main, U_drift6, U_inf, advect_ambient: bool):
@@ -553,6 +573,63 @@ def _sd_coordinate_velocity(U_main, U_drift6, U_inf, advect_ambient: bool):
   if advect_ambient:
     U_advect = U_advect + U_inf
   return U_advect
+
+
+def initial_step_diagnostics():
+  """Fixed-shape scalar diagnostics suitable for a public integrator carry.
+
+  Unmeasured residuals are NaN, not zero. ``attempted`` distinguishes the
+  initial state from a checked step. Lanczos convergence is a stopping-rule
+  verdict, not a certified bound on square-root error.
+  """
+  flags = ('attempted', 'accepted', 'failed', 'ever_failed', 'halted',
+           'residuals_checked', 'main_converged', 'drift_converged',
+           'far_field_converged', 'near_field_converged',
+           'real_neighbor_overflow', 'near_neighbor_overflow', 'finite')
+  info = {name: jnp.asarray(False) for name in flags}
+  for name in ('main_rel_residual', 'drift_response_rel_residual',
+               'drift_tangent_rel_residual', 'far_field_rel_change',
+               'near_field_rel_change'):
+    info[name] = jnp.asarray(jnp.nan, REAL_DTYPE)
+  for name in ('failure_code', 'far_field_iters', 'near_field_iters'):
+    info[name] = jnp.asarray(0, jnp.int32)
+  return info
+
+
+def _step_diagnostics(main, drift, far, near, state, next_state, finite,
+                      *, thermal):
+  """Collect independent failure reasons; bits are documented in the SD guide."""
+  d = initial_step_diagnostics()
+  d.update(attempted=jnp.asarray(True), finite=finite,
+           residuals_checked=jnp.asarray(True),
+           main_converged=main.get('converged', jnp.asarray(False)),
+           drift_converged=drift.get('converged', jnp.logical_not(thermal)),
+           main_rel_residual=main.get('rel_residual', d['main_rel_residual']),
+           far_field_converged=far['real_sqrt_converged'],
+           far_field_rel_change=far['real_sqrt_rel_change'],
+           far_field_iters=far['real_sqrt_iters'],
+           near_field_converged=near['converged'],
+           near_field_rel_change=near['rel_change'],
+           near_field_iters=near['iters'])
+  for name in ('response_rel_residual', 'tangent_rel_residual'):
+    d['drift_' + name] = drift.get(name, d['drift_' + name])
+  d['real_neighbor_overflow'] = jnp.asarray(
+      state.rpy.real.neighbors.did_buffer_overflow
+      | next_state.rpy.real.neighbors.did_buffer_overflow, dtype=bool)
+  d['near_neighbor_overflow'] = jnp.asarray(
+      state.nf.neighbors.did_buffer_overflow
+      | next_state.nf.neighbors.did_buffer_overflow, dtype=bool)
+  failures = (
+      thermal & ~d['far_field_converged'],
+      thermal & ~d['near_field_converged'],
+      ~d['main_converged'], thermal & ~d['drift_converged'],
+      d['real_neighbor_overflow'], d['near_neighbor_overflow'], ~finite)
+  code = sum(jnp.asarray(bad, jnp.int32) * (1 << i)
+             for i, bad in enumerate(failures))
+  failed = code != 0
+  d.update(failure_code=code, failed=failed, ever_failed=failed,
+           halted=failed, accepted=~failed)
+  return d
 
 
 # ---------------------------------------------------------------------------
@@ -588,6 +665,11 @@ def build_sd_brownian_step(
   """Build the overdamped FSD Brownian timestep.
 
   Args:
+    return_residual: retained for API compatibility; true-residual checks are
+      always enabled. Failed attempts retain input positions, neighbor state
+      and warm start. Public integrators also retain time, RNG and stresslets
+      and latch the failure. There is no bypass, automatic noise resampling,
+      or timestep retry.
     space_fns: ``(displacement_fn, shift_fn)`` or ``+(box_fn)`` for live
       Lees-Edwards shear.  Under shear, ``step_fn`` accepts the runtime gammas
       (``gamma_xy``/``gamma_xz``/``gamma_yz`` or ``shear=``) and an ambient
@@ -635,8 +717,8 @@ def build_sd_brownian_step(
       original FSD restart length, two cycles).  On near-contact phi=0.45
       configurations this gives ~0.5% drift error; one cycle gives 10-40%,
       while the main solve's budget reaches 1e-6 at twice the cost -- far
-      tighter than this single-sample estimator can use.  Deliberately
-      truncated, so these solves report no residual and never warn.
+      tighter than this single-sample estimator can use. These bounded solves
+      now report true residuals and participate in the failure policy.
     rfd_gmres_solve_method: jax GMRES implementation for the two displaced
       solves.  Leave at ``'batched'``: ``'incremental'`` exits a restart on a
       residual *estimate*, which the cold and warm solve hit at different true
@@ -677,8 +759,10 @@ def build_sd_brownian_step(
     ``info['drift_tangent_gmres_info']`` always, and with
     ``return_residual=True`` also ``info['drift_response_rel_residual']``,
     ``info['drift_tangent_rel_residual']`` and ``info['drift_converged']``
-    (true residuals, plus an in-jit warning on failure).  The RFD branch
-    reports nothing -- its displaced solves are truncated by design.
+    (true residuals, plus an in-jit warning on failure). The RFD branch now
+    reports the true residuals of its plus/minus solves under the same response/
+    tangent names. ``info['diagnostics']`` aggregates step acceptance and failure
+    reasons; ``info['far_field']`` preserves the original Lanczos diagnostics.
   """
   # The whole step is jitted end-to-end, so the saddle solve must use an
   # on-device preconditioner.  ``'ic0'`` builds a host RCM + incomplete-Cholesky
@@ -698,6 +782,11 @@ def build_sd_brownian_step(
 
   if nf_method not in ('pair', 'lanczos'):
     raise ValueError("nf_method must be 'pair' or 'lanczos'")
+  if 'failure_policy' in rpy_kwargs:
+    raise ValueError("SD always halts on failure; failure_policy is not an option")
+  # A timestep must check true residuals even when an older caller disabled
+  # optional reporting. Standalone solvers still support diagnostic-only use.
+  return_residual = True
 
   # Precision-aware tolerance floors: float32 GMRES/Lanczos residuals bottom out
   # around ~1e-6, so a tighter target is unreachable and only burns iterations.
@@ -713,8 +802,8 @@ def build_sd_brownian_step(
     (rfd_epsilon, _rfd_floor, _rfd_ceiling,
      _rfd_clamp_gap) = _resolve_rfd_epsilon(rfd_epsilon, gmres_tol, a)
     # Bound the RFD GMRES budget in BOTH precisions, independently of the main
-    # solve's (larger) budget.  These solves are truncated by design and
-    # therefore pass ``return_residual=False`` (no convergence warning).
+    # solve's (larger) budget. Their true residuals are now checked so a
+    # truncated RFD solve participates in the step failure policy.
     if rfd_gmres_restart is None:
       rfd_gmres_restart = 50
     if rfd_gmres_maxiter is None:
@@ -746,7 +835,7 @@ def build_sd_brownian_step(
     _rfd_ceiling = None
     _rfd_clamp_gap = lubrication_clamp_gap()
 
-  init_fn, solve_fn = build_saddle_solve(
+  saddle_init_fn, solve_fn = build_saddle_solve(
       space_fns, a, eta,
       xi=xi, n_particles=n_particles, phi=phi,
       r_lub=r_lub, r_p=r_p, gmres_tol=gmres_tol,
@@ -778,6 +867,14 @@ def build_sd_brownian_step(
   # state and reused for every step.
   _wave_cache = {}
 
+  def init_fn(positions, **kwargs):
+    state = saddle_init_fn(positions, **kwargs)
+    # Resolve concrete wave constants before a public apply is traced by
+    # jit/scan or the latched-failure guard. Never cache traced mode arrays.
+    if 'wave_sqrt' not in _wave_cache:
+      _wave_cache['wave_sqrt'] = build_Mw_grand_sqrt_sampler(state.rpy.wave)
+    return state
+
   has_box_fn = bool(getattr(solve_fn, 'has_box_fn', False))
   fractional_coordinates = bool(
       getattr(solve_fn, 'fractional_coordinates', True))
@@ -786,6 +883,7 @@ def build_sd_brownian_step(
   @partial(jax.jit, static_argnums=(9,))
   def _step_core(state, q, key, force, torque, E_inf, L_inf, x0, shear_kwargs,
                  wave_sqrt):
+    input_state = state
     # Live deformed box from the shear gammas (None for a static box).  Under
     # shear, re-bind the incoming state's neighbor lists + box_matrix to THIS
     # step's box so the real-space Lanczos (reads ``rpy.real.box_matrix``) and
@@ -814,12 +912,13 @@ def build_sd_brownian_step(
     slip_sampler = make_far_field_slip_sampler(
         solve_fn, state, q, kT, dt, mr_iters=mr_iters,
         lanczos_tol=lanczos_tol, precond=slip_precond, wave_sqrt=wave_sqrt,
-        current_box=current_box)
+        current_box=current_box, return_info=True)
     nf_sampler = make_nearfield_brownian_sampler(
         solve_fn, state, q, kT, dt, preconditioned=True,
-        iters=nf_iters, tol=lanczos_tol, prepared=prepared_nf, method=nf_method)
-    U_B_flat = slip_sampler(k_slip)
-    F_B_nf = nf_sampler(k_nf)
+        iters=nf_iters, tol=lanczos_tol, prepared=prepared_nf, method=nf_method,
+        return_info=True)
+    U_B_flat, far_info = slip_sampler(k_slip)
+    F_B_nf, near_info = nf_sampler(k_nf)
 
     # (3) one combined deterministic + Brownian saddle solve.  ``x0`` is the
     # previous step's solution (the warm start the original FSD code uses):
@@ -848,7 +947,7 @@ def build_sd_brownian_step(
     if drift_method == 'implicit':
       # The two tangent solves run at the main solve's full budget, so their
       # convergence is reported on the same policy as the main solve's (and
-      # warns from inside the jit); the RFD branch stays silent by design.
+      # warns from inside the jit); RFD also checks both displaced solves.
       if return_stresslet:
         U_drift6, S5_drift, drift_info = implicit_drift(
             solve_fn, state, q, k_drift, kT=kT,
@@ -863,23 +962,23 @@ def build_sd_brownian_step(
             return_residual=return_residual, return_info=True)
     elif drift_method == 'rfd':
       if return_stresslet:
-        U_drift6, S5_drift = rfd_drift(
+        U_drift6, S5_drift, drift_info = rfd_drift(
             solve_fn, state, q, k_drift,
             eps=rfd_epsilon, kT=kT, shift_fn=shift_fn, atol=rfd_atol,
             step_kwargs=shear_kwargs,
             gmres_restart=rfd_gmres_restart,
             gmres_maxiter=rfd_gmres_maxiter,
             gmres_solve_method=rfd_gmres_solve_method,
-            return_stresslet=True)
+            return_stresslet=True, return_info=True)
         S5 = S5 + S5_drift
       else:
-        U_drift6 = rfd_drift(
+        U_drift6, drift_info = rfd_drift(
             solve_fn, state, q, k_drift,
             eps=rfd_epsilon, kT=kT, shift_fn=shift_fn, atol=rfd_atol,
             step_kwargs=shear_kwargs,
             gmres_restart=rfd_gmres_restart,
             gmres_maxiter=rfd_gmres_maxiter,
-            gmres_solve_method=rfd_gmres_solve_method)
+            gmres_solve_method=rfd_gmres_solve_method, return_info=True)
 
     # Advance with the deterministic+Brownian relative velocity.  In a live
     # fractional sheared box, H(t) already carries the affine translational
@@ -894,9 +993,29 @@ def build_sd_brownian_step(
     # on-device, shape-preserving) and hand the next state back in ``info`` --
     # threading this avoids an eager host ``refresh_state`` between steps, whose
     # per-step neighbor-list rebuilds are catastrophically slow on GPU.
-    next_state = solve_fn.refresh_state(state, q_new, **shear_kwargs)
+    finite = (jnp.all(jnp.isfinite(q_new)) & jnp.all(jnp.isfinite(S5))
+              & jnp.all(jnp.isfinite(q))
+              & jnp.all(jnp.isfinite(force)) & jnp.all(jnp.isfinite(torque))
+              & jnp.all(jnp.isfinite(E_inf))
+              & jnp.all(jnp.isfinite(U_total6))
+              & jnp.all(jnp.isfinite(q11_sol))
+              & jnp.all(jnp.isfinite(U_B_flat))
+              & jnp.all(jnp.isfinite(F_B_nf)))
+    if L_inf is not None:
+      finite = finite & jnp.all(jnp.isfinite(L_inf))
+    # Do not feed NaNs into neighbor-list cell indexing.
+    refresh_q = jnp.where(finite, q_new, q)
+    next_state = solve_fn.refresh_state(state, refresh_q, **shear_kwargs)
+    diagnostics = _step_diagnostics(
+        info, drift_info or {'converged': jnp.asarray(True)},
+        far_info, near_info, state, next_state, finite,
+        thermal=kT != 0)
 
     out_info = dict(info)
+    out_info['far_field'] = far_info
+    out_info['near_field'] = near_info
+    out_info['diagnostics'] = diagnostics
+    out_info['proposed_positions'] = q_new
     out_info['U_drift'] = U_drift6
     if drift_info is not None:
       # Namespaced so the main solve's own residual/convergence keys survive.
@@ -909,6 +1028,13 @@ def build_sd_brownian_step(
     # Warm start for the NEXT step's main solve (moments + relative velocity;
     # the drift is excluded -- it is not part of the saddle solution).
     out_info['x0'] = (q11_sol, jnp.concatenate([U_main, Om_main], axis=-1))
+    accepted = diagnostics['accepted']
+    q_new = jnp.where(accepted, q_new, q)
+    next_state = jax.lax.cond(
+        accepted, lambda: next_state, lambda: input_state)
+    out_info['next_state'] = next_state
+    out_info['x0'] = jax.tree.map(
+        lambda new, old: jnp.where(accepted, new, old), out_info['x0'], x0)
     return q_new, S5, out_info
 
   def step_fn(state, positions_frac, key, *,
