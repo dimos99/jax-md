@@ -17,8 +17,8 @@ deterministic solve already inverts (Fiore & Swan 2019):
 * **Far-field slip** ``U^B ~ N(0, (2kT/dt) M)`` -- reuses the existing PSE grand
   sampler (real-space Lanczos square root + analytic wave-space square root) in
   the flat-11 moment layout the saddle top block expects.  No new math (Sec. 1).
-* **Near-field force** ``F^B_nf ~ N(0, (2kT/dt) R^nf_FU)`` -- new: a
-  preconditioned Krylov square root of the matrix-free ``R^nf_FU`` (Sec. 2).
+* **Near-field force** ``F^B_nf ~ N(0, (2kT/dt) R^nf_FU)`` -- analytic
+  independent pair factors, reduced to scalar and 2x2 square roots (Sec. 2).
 * **Thermal drift** -- one random-response solve and one implicit tangent solve
   at the same configuration; centred RFD remains available (Sec. 4).
 
@@ -27,11 +27,11 @@ stresslet-RPY Brownian paths are untouched.  The whole step is **device
 resident and jitted**: the deterministic/drift saddle solves use the on-device
 Chebyshev-Schur preconditioner (the ``build_saddle_solve`` default) and the
 Brownian square roots use on-device
-samplers (real-space Lanczos + analytic wave-space + Jacobi-preconditioned
-near-field Lanczos), so there is no host IC(0) factor and no ``jax.pure_callback``
+samplers (real-space Lanczos + analytic wave-space + analytic near-field
+pair sampling), so there is no host IC(0) factor and no ``jax.pure_callback``
 anywhere in the timestep.
 
-Near-field preconditioner -- the covariance-correctness landmine
+Legacy Lanczos preconditioner (explicit diagnostic option)
 ----------------------------------------------------------------
 The preconditioned near-field square root uses two *distinct* objects on the
 neighborless rows (a particle with no neighbor within ``r_lub`` has an exactly
@@ -71,6 +71,10 @@ from jax_md.hydro.sd_saddle import (
 from jax_md.hydro.rpy import _sample_wave_grand_noise
 from jax_md.hydro.rpy_real_det_helpers import REAL_DTYPE
 from jax_md.hydro.rpy_real_stoch import lanczos_sqrt_mv
+from jax_md.hydro.sd_nearfield_stoch import (
+    pair_sqrt_coefficients,
+    apply_pair_noise,
+)
 from jax_md.hydro.rpy_brownian_constrained import (
     make_real_grand_slip_sampler,
     make_grand_slip_sampler,
@@ -275,11 +279,49 @@ def far_field_slip(solve_fn, state, positions, kT, dt, key, *,
 
 
 # ---------------------------------------------------------------------------
-# Sec. 2 -- near-field Brownian force (the new preconditioned square root)
+# Sec. 2 -- near-field Brownian force (analytic pair square roots)
 # ---------------------------------------------------------------------------
 def make_nearfield_brownian_sampler(solve_fn, state, positions, kT, dt, *,
                                     preconditioned=True, iters=20, tol=1e-3,
-                                    prepared=None):
+                                    prepared=None, method=None):
+  """Sample the lubrication force with covariance ``(2kT/dt) R^nf_FU``.
+
+  The default uses analytic independent pair factors (Fiore & Swan 2019,
+  Eqs. 4.9-4.10). Equal-sphere symmetry reduces each factor to scalar and
+  2x2 square roots: no Lanczos tolerance or iteration cap is involved.
+  ``iters`` and ``tol`` therefore only affect ``method='lanczos'``, the
+  retained approximate diagnostic implementation. ``preconditioned=False``
+  without an explicit method preserves the legacy bare Lanczos reference.
+
+  ``prepared`` must describe these positions and the live box. Different
+  neighbor layouts may produce different individual draws but the same
+  covariance. Fixed-layout RNG replay is deterministic.
+  """
+  if method is None:
+    method = 'pair' if preconditioned else 'lanczos'
+  if method not in ('pair', 'lanczos'):
+    raise ValueError("near-field sampling method must be 'pair' or 'lanczos'")
+  if method == 'lanczos':
+    return _make_lanczos_nearfield_brownian_sampler(
+        solve_fn, state, positions, kT, dt, preconditioned=preconditioned,
+        iters=iters, tol=tol, prepared=prepared)
+  if prepared is None:
+    prepared = solve_fn.nf_apply.prepare(state.nf, positions)
+  coefficients = pair_sqrt_coefficients(prepared.pair_fu_scalars)
+  scale = jnp.sqrt(jnp.asarray(2.0 * kT / dt, dtype=REAL_DTYPE))
+
+  @jax.jit
+  def sampler(key):
+    noise = jax.random.normal(
+        key, (prepared.pair_receivers.shape[0], 4, 3), dtype=REAL_DTYPE)
+    return scale * apply_pair_noise(prepared, coefficients, noise)
+
+  return sampler
+
+
+def _make_lanczos_nearfield_brownian_sampler(
+    solve_fn, state, positions, kT, dt, *,
+    preconditioned=True, iters=20, tol=1e-3, prepared=None):
   """Build a jitted sampler ``F^B_nf ~ N(0, (2kT/dt) R^nf_FU)`` ``(N,6)``.
 
   Returns ``sampler(key) -> F (N,6)``.  The square root runs under ``jit`` so a
@@ -363,11 +405,12 @@ def make_nearfield_brownian_sampler(solve_fn, state, positions, kT, dt, *,
 
 
 def nearfield_brownian_force(solve_fn, state, positions, kT, dt, key, *,
-                             preconditioned=True, iters=20, tol=1e-3):
+                             preconditioned=True, iters=20, tol=1e-3,
+                             method=None):
   """Convenience single draw of ``F^B_nf`` (builds and calls a jitted sampler)."""
   sampler = make_nearfield_brownian_sampler(
       solve_fn, state, positions, kT, dt,
-      preconditioned=preconditioned, iters=iters, tol=tol)
+      preconditioned=preconditioned, iters=iters, tol=tol, method=method)
   return sampler(key)
 
 
@@ -532,6 +575,7 @@ def build_sd_brownian_step(
     r_p: Optional[float] = None,
     mr_iters: int = 50,
     nf_iters: int = 40,
+    nf_method: str = 'pair',
     lanczos_tol: float = 1e-3,
     gmres_tol: float = 1e-3,
     rfd_gmres_restart: Optional[int] = None,
@@ -577,12 +621,15 @@ def build_sd_brownian_step(
       every RFD GMRES burn its full
       ``rfd_gmres_restart * rfd_gmres_maxiter`` budget.
     r_lub, r_p: near-field and IC(0)-truncation cutoffs (defaults ``4a`` / ``2.1a``).
-    mr_iters, nf_iters: Lanczos iteration caps for the far/near-field samplers.
-      ``nf_iters`` defaults to 40: the near-field square root is stiff at
-      dense packings, where a 20-iteration cap is unconverged at phi=0.45 near
-      contact in both precisions; the far-field Lanczos converges in ~5
-      iterations there, so ``mr_iters`` is pure headroom.
-    lanczos_tol, gmres_tol: square-root and saddle-solve tolerances.
+    nf_method: ``'pair'`` (default) samples the near-field force with analytic
+      pair factors and no iterative truncation. ``'lanczos'`` retains the
+      approximate legacy method for diagnostics; its successive-iterate
+      stopping criterion is not an accuracy bound. Pair sampling changes the
+      seeded trajectory, but preserves the target covariance.
+    mr_iters: Lanczos iteration cap for the real-space far-field sampler.
+    nf_iters: iteration cap used only with ``nf_method='lanczos'``.
+    lanczos_tol, gmres_tol: iterative square-root and saddle-solve tolerances;
+      ``lanczos_tol`` has no effect on analytic near-field pair sampling.
     rfd_gmres_restart, rfd_gmres_maxiter: GMRES budget for the two RFD displaced
       solves (default ``restart=50, maxiter=2`` in both precisions -- the
       original FSD restart length, two cycles).  On near-contact phi=0.45
@@ -648,6 +695,9 @@ def build_sd_brownian_step(
     raise ValueError(
         "drift_method must be 'implicit', 'rfd', or 'none', got %r" %
         (drift_method,))
+
+  if nf_method not in ('pair', 'lanczos'):
+    raise ValueError("nf_method must be 'pair' or 'lanczos'")
 
   # Precision-aware tolerance floors: float32 GMRES/Lanczos residuals bottom out
   # around ~1e-6, so a tighter target is unreachable and only burns iterations.
@@ -759,7 +809,7 @@ def build_sd_brownian_step(
 
     # (1) far-field slip; (2) near-field Brownian force.  Both samplers are
     # fully on-device (real-space Lanczos + analytic wave-space square root;
-    # on-device Jacobi-preconditioned near-field Lanczos) -- no host IC(0), no
+    # analytic near-field pair factors by default) -- no host IC(0), no
     # pure_callback -- so the whole step compiles to one XLA program.
     slip_sampler = make_far_field_slip_sampler(
         solve_fn, state, q, kT, dt, mr_iters=mr_iters,
@@ -767,7 +817,7 @@ def build_sd_brownian_step(
         current_box=current_box)
     nf_sampler = make_nearfield_brownian_sampler(
         solve_fn, state, q, kT, dt, preconditioned=True,
-        iters=nf_iters, tol=lanczos_tol, prepared=prepared_nf)
+        iters=nf_iters, tol=lanczos_tol, prepared=prepared_nf, method=nf_method)
     U_B_flat = slip_sampler(k_slip)
     F_B_nf = nf_sampler(k_nf)
 
@@ -900,6 +950,7 @@ def build_sd_brownian_step(
   # ``PjitFunction``s and forces the jitted step to recompile every step).
   step_fn.refresh_state = solve_fn.refresh_state
   step_fn.drift_method = drift_method
+  step_fn.nf_method = nf_method
   # RFD step provenance for run metadata: resolved from a mix of arguments,
   # dtype and an import-time environment variable.
   step_fn.rfd_epsilon = rfd_epsilon

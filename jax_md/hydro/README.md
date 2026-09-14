@@ -391,6 +391,13 @@ A = [[M, B], [Bᵀ, −R^nf_FU]]
 Use this level when particles come close enough for lubrication to matter —
 dense suspensions, gelation, contact-rich rheology.
 
+Near-field Brownian forces use analytic equal-sphere pair factors by default
+(`nf_method='pair'`), preserving the lubrication covariance up to roundoff
+without a Lanczos stopping tolerance. The older approximate sampler remains
+available as `nf_method='lanczos'`; only that option uses `nf_iters`.
+The new factorization changes seeded trajectories while preserving their
+target distribution. Far-field sampling is unchanged.
+
 ```python
 from jax_md import energy, simulate, space
 
@@ -480,8 +487,9 @@ Full Stokesian Dynamics:
 - `tests/sd_test.py` — one focused suite covering independent near-field
   references, pair and many-body resistance, analytic sphere limits,
   constrained-RPY reduction, implicit/RFD drift contracts, live shear, both public
-  integrators, near-field fast paths and solver reporting. A strict `xfail`
-  records the known production-setting near-field Lanczos truncation.
+  integrators, near-field fast paths and solver reporting. Analytic pair and
+  many-body covariance checks cover the production near-field Brownian sampler
+  in both precisions; it no longer uses a truncated Lanczos square root.
 - `tests/gel_oscillatory_quench_example_test.py` and
   `tests/stress_average_example_test.py` — pure example/I/O helper tests, kept
   separate from the SD algorithm suite.

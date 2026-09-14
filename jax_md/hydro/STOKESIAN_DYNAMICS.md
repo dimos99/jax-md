@@ -31,6 +31,7 @@ The most relevant files are:
 | `sd_nearfield.py` | Matrix-free near-field lubrication resistance `R^nf`. |
 | `sd_saddle.py` | Deterministic FSD saddle-point solve. |
 | `sd_brownian.py` | Brownian FSD step: split noise plus implicit tangent drift (RFD fallback). |
+| `sd_nearfield_stoch.py` | Analytic pair factors for near-field Brownian force. |
 | `simulate.py` | User-facing `simulate.sd` and `simulate.sd_with_shear` wrappers. |
 
 The original FSD code (Fiore & Swan, C++/CUDA) is the reference
@@ -723,29 +724,43 @@ F_B^nf ~ N(0, (2 kT / dt) R^nf_FU)
 
 in `(N, 6)` force/torque space.
 
-The unpreconditioned version applies a Lanczos square root directly to the
-matrix-free `R^nf_FU` operator.
-
-The default preconditioned version uses an on-device diagonal conditioning
-split. The subtle part is the treatment of particles with no lubrication
-neighbors. For such particles, the corresponding rows of `R^nf_FU` are exactly
-zero. The code uses two separate objects:
-
-- `Shift_nn`: an additive conditioning shift used only inside the Lanczos
-  operator for neighborless rows.
-- `Proj`: a strict 0/1 projector applied only when unwinding the preconditioned
-  sample.
-
-This gives
+The default `nf_method='pair'` uses independent pair sampling, as described
+in Fiore & Swan (2019), equations (4.9)-(4.10). For equal spheres there is no
+need to factor a general 12x12 matrix: the normalized collective and relative
+modes `U+/- = (U_i +/- U_j)/sqrt(2)` couple to `Omega-/+`. Longitudinal modes
+have eigenvalues `XA11 +/- XA12` and `XC11 -/+ XC12`. In each transverse
+plane the block is
 
 ```text
-Cov(F) = c Proj (R^nf_FU + Shift_nn) Proj
-       = c R^nf_FU,
-c = 2 kT / dt.
+[[YA11 +/- YA12, YB11 +/- YB12],
+ [YB11 +/- YB12, YC11 -/+ YC12]].
 ```
 
-The projector annihilates the artificial shift exactly. This separation is
-checked in `tests/sd_test.py`, including all six force/torque rows.
+The torque coordinate is rotated by `rhat cross Omega`. Each PSD 2x2 block
+has the analytic symmetric square root
+`sqrt(K) = (K + sqrt(det(K)) I) / sqrt(trace(K) + 2 sqrt(det(K)))`,
+with explicit zero handling and scaling for numerical stability. Physical
+radius/viscosity factors are applied before factorization. Cross products
+avoid choosing a tangent frame. Independent Gaussian vectors in these modes
+are transformed back to both particle forces/torques and summed over pairs.
+Thus `Cov(F) = (2kT/dt) sum_pair R_pair = (2kT/dt) R_nf`, up to roundoff.
+
+Prepared neighbor buffers pack each unordered pair once into a fixed capacity
+of half the directed-edge capacity. Padded pairs have zero coefficients and
+isolated particles receive exactly zero force. The additional prepared storage
+is 13 floating-point values and two indices per pair-capacity slot. All work
+is vectorized and jittable; there is no global near-field square root, Lanczos
+stopping criterion, or host factorization. Fixed-layout RNG replay is
+deterministic, but individual draws differ from the former sampler and can
+also differ between neighbor layouts.
+
+`nf_method='lanczos'` retains the approximate legacy diagnostic path with
+diagonal conditioning and the isolated-particle shift/projector. `nf_iters`
+and the near-field use of `lanczos_tol` apply only to that option. The
+standalone sampler's `preconditioned=False` with no explicit method retains
+the bare Lanczos reference. The analytic production sampler does not depend
+on an iteration cap or tolerance, so it removes both premature stopping and
+cap exhaustion. The far-field Lanczos algorithm is unchanged.
 
 ### Implicit thermal drift
 
@@ -979,7 +994,7 @@ In this repo it is concentrated in `sd_nearfield.py`, `sd_saddle.py`, and
 | Near-field kernels | Separate `RFU`, `RFE`, `RSU`, `RSE` CUDA kernels. | One unified pair-operator builder over `[U, Omega, E] -> [F, L, S]`. |
 | Moment basis | FSD arrays are organized as force/torque/stresslet blocks. | Solver algebra uses orthonormal tensor coordinates for symmetry. |
 | Saddle preconditioner | RCM plus incomplete Cholesky is central. | Default is on-device Chebyshev Schur; optional `ic0` mirrors FSD for validation. |
-| Brownian near-field preconditioning | Preconditioner code exists, with parts commented/debugged in the checked source. | Uses an on-device diagonal split with explicit shift/projector covariance proof. |
+| Brownian near-field sampling | Preconditioned Lanczos; pair sampling also described in Sec. 4.2. | Analytic equal-sphere pair factors, avoiding iterative error and general pair Cholesky; legacy Lanczos is diagnostic-only. |
 | Live shear wave operator | FSD updates sheared grid vectors. | JAX exact live-box path rebuilds reciprocal mode factors for the current box. |
 | State updates | CUDA work arrays and HOOMD neighbor lists. | Shape-preserving JAX neighbor-list updates to avoid recompilation. |
 
@@ -1021,10 +1036,11 @@ The validation layers include:
 - Live-shear consistency, both public integrators, near-field implementation
   equivalence, and truthful GMRES convergence reporting.
 
-A strict expected-failure test records the known near-field Lanczos truncation
-at production settings when `6N > nf_iters`. Detailed far-field PSE covariance
-is tested in the lower-level `rpy_*` suites; noisy SD-level Monte-Carlo sweeps
-and iteration-count benchmarks are intentionally not duplicated here.
+The former expected-failure test is now an exact many-body covariance-factor
+check for both Dense and Sparse neighbor layouts. All supported table rows
+are also checked against independently assembled 12x12 pair resistances in
+float32 and float64, at non-unit radius and arbitrary directions. Detailed
+far-field PSE covariance is tested in the lower-level `rpy_*` suites.
 
 ## Parameters and Tuning
 

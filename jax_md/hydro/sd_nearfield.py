@@ -331,6 +331,10 @@ class PreparedNearField(NamedTuple):
     receivers, senders: ``(E,)`` int32 directed-edge endpoints.
     has_neighbor: ``(N,)`` bool -- >=1 live lubrication edge (same mask as
       ``diagonal_FU_mask_prepared``).
+    pair_rhat, pair_fu_scalars: ``(E//2,3)`` directions and ``(E//2,10)``
+      dimensional FU scalars for analytic Brownian sampling. Live unordered
+      pairs are packed into a fixed-capacity buffer; padding is exactly zero.
+    pair_receivers, pair_senders: ``(E//2,)`` unordered-pair endpoints.
 
   TODO(perf): a Dense edge list has ``receivers == repeat(arange(N), max_k)``,
   which makes the ``segment_sum`` in :func:`apply_prepared_blocks` (and its
@@ -347,6 +351,10 @@ class PreparedNearField(NamedTuple):
   receivers: jnp.ndarray
   senders: jnp.ndarray
   has_neighbor: jnp.ndarray
+  pair_rhat: jnp.ndarray
+  pair_fu_scalars: jnp.ndarray
+  pair_receivers: jnp.ndarray
+  pair_senders: jnp.ndarray
 
 
 def apply_prepared_blocks(prepared: PreparedNearField, gen_velocity):
@@ -655,12 +663,31 @@ def build_nearfield_resistance(
     self_blocks = ops.segment_sum(R_self, receivers, N)
     has_neighbor = ops.segment_sum(
         edge_mask.astype(jnp.int32), receivers, N) > 0
+    unique_pair = edge_mask & (receivers < senders)
+    dimensional = _dim_scalars(scalars, a, eta)
+    fu_scalars = jnp.stack(
+        [dimensional[name] for name in nf_table.COLUMN_NAMES[:10]], axis=-1)
+    # Every live unordered pair has two directed edges, so E//2 is a safe
+    # fixed capacity for either supported neighbor format. Packing halves
+    # the random-vector storage and avoids generating noise for reverse edges.
+    # Overflowed neighbor lists are invalid for the deterministic operator too.
+    pair_index = jnp.nonzero(
+        unique_pair, size=receivers.shape[0] // 2,
+        fill_value=receivers.shape[0])[0]
+
+    def pack(values):
+      return values.at[pair_index].get(mode='fill', fill_value=0)
+
     return PreparedNearField(
         self_blocks=self_blocks,
         cross_blocks=R_cross,
         receivers=receivers,
         senders=senders,
         has_neighbor=has_neighbor,
+        pair_rhat=pack(rhat),
+        pair_fu_scalars=pack(fu_scalars),
+        pair_receivers=pack(receivers),
+        pair_senders=pack(senders),
     )
 
   def prepare_fn(state, positions):
