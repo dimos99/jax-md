@@ -1259,6 +1259,39 @@ def test_build_rejects_nonpositive_physical_params(bad_kwargs):
     rpy.build_rpy_mobility(space_fns, **params)
 
 
+def test_lanczos_cached_projection_matches_dense_square_root():
+  """Cached coefficients preserve multi-step convergence and capped output."""
+  from jax_md.hydro.rpy_real_stoch import lanczos_sqrt_mv
+
+  rng = np.random.default_rng(18)
+  q, _ = np.linalg.qr(rng.normal(size=(24, 24)))
+  eigenvalues = np.linspace(0.5, 4.0, 24)
+  matrix = jnp.asarray((q * eigenvalues) @ q.T, dtype=_dtype())
+  vector = jnp.asarray(rng.normal(size=24), dtype=_dtype())
+  expected = (q * np.sqrt(eigenvalues)) @ q.T @ np.asarray(vector)
+
+  def sample(v, cap):
+    return lanczos_sqrt_mv(lambda m, x: m @ x, matrix, v,
+                           iters=cap, tol=1e-5, return_info=True)
+
+  eager = sample(vector, 24)
+  compiled = jax.jit(lambda v: sample(v, 24))(vector)
+  for result in (eager, compiled):
+    approx, change, count, ok = result
+    assert bool(ok) and 2 < int(count) < 24
+    assert float(change) <= 1e-5
+    np.testing.assert_allclose(approx, expected, rtol=1e-4, atol=1e-5)
+  assert int(eager[2]) == int(compiled[2])
+
+  # At a one-step cap there is no preceding iterate; retain the Ritz
+  # approximation while reporting non-convergence under jit.
+  approx, change, count, ok = jax.jit(lambda v: sample(v, 1))(vector)
+  ritz = jnp.vdot(vector, matrix @ vector) / jnp.vdot(vector, vector)
+  np.testing.assert_allclose(approx, jnp.sqrt(ritz) * vector,
+                             rtol=2e-6, atol=2e-6)
+  assert not bool(ok) and int(count) == 1 and np.isinf(float(change))
+
+
 def test_lanczos_breakdown_is_exact_termination_not_failure():
   """Lanczos breakdown means the Krylov space is M-invariant, so the
   projection is exactly sqrt(M) v. It must be reported as converged, not as a

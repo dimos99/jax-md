@@ -161,15 +161,16 @@ def lanczos_sqrt_mv(matvec: Callable[[object, jnp.ndarray], jnp.ndarray],
         rel_change0 = jnp.asarray(jnp.inf, dtype=REAL_DTYPE)
         it_count0 = jnp.array(0, dtype=jnp.int32)
         done0 = jnp.array(False)
+        coeff0 = jnp.zeros((iters,), dtype=REAL_DTYPE)
 
         def body(k, state):
-            q_prev_i, q_curr_i, beta_prev_i, alpha_arr_i, beta_arr_i, basis_i, rel_change_i, it_count_i, done_i = state
+            q_prev_i, q_curr_i, beta_prev_i, alpha_arr_i, beta_arr_i, basis_i, rel_change_i, it_count_i, done_i, coeff_i = state
 
             def _skip(vals):
                 return vals
 
             def _step(vals):
-                q_prev_s, q_curr_s, beta_prev_s, alpha_arr_s, beta_arr_s, basis_s, _, it_count_s, _ = vals
+                q_prev_s, q_curr_s, beta_prev_s, alpha_arr_s, beta_arr_s, basis_s, _, it_count_s, _, coeff_prev = vals
                 basis_s = basis_s.at[k].set(q_curr_s)
 
                 w = matvec(params, q_curr_s)
@@ -186,11 +187,12 @@ def lanczos_sqrt_mv(matvec: Callable[[object, jnp.ndarray], jnp.ndarray],
                 alpha_arr_s = alpha_arr_s.at[k].set(alpha)
                 beta_arr_s = beta_arr_s.at[k].set(beta)
                 it_count_new = it_count_s + 1
+                # The previous projection is already available from the last
+                # iteration. Keep it in the loop state rather than factoring
+                # the same padded tridiagonal matrix a second time.
+                coeff_curr = _sqrt_coeff(alpha_arr_s, beta_arr_s, it_count_new)
 
                 def _compute_rel(_):
-                    coeff_curr = _sqrt_coeff(alpha_arr_s, beta_arr_s, it_count_new)
-                    prev_dim = jnp.maximum(jnp.array(1, dtype=jnp.int32), it_count_new - 1)
-                    coeff_prev = _sqrt_coeff(alpha_arr_s, beta_arr_s, prev_dim)
                     diff = coeff_curr - coeff_prev
                     numer = jnp.sqrt(jnp.maximum(
                         jnp.real(jnp.vdot(diff, diff)),
@@ -229,23 +231,23 @@ def lanczos_sqrt_mv(matvec: Callable[[object, jnp.ndarray], jnp.ndarray],
                     rel_change_new,
                     it_count_new,
                     done_new,
+                    coeff_curr,
                 )
 
             return lax.cond(
                 done_i,
                 _skip,
                 _step,
-                (q_prev_i, q_curr_i, beta_prev_i, alpha_arr_i, beta_arr_i, basis_i, rel_change_i, it_count_i, done_i),
+                (q_prev_i, q_curr_i, beta_prev_i, alpha_arr_i, beta_arr_i, basis_i, rel_change_i, it_count_i, done_i, coeff_i),
             )
 
-        init_state = (q_prev, q_curr, beta_prev, alphas, betas, basis, rel_change0, it_count0, done0)
-        q_prev_f, q_curr_f, beta_prev_f, alpha_f, beta_f, basis_f, rel_change_f, iters_used, done_f = lax.fori_loop(
+        init_state = (q_prev, q_curr, beta_prev, alphas, betas, basis, rel_change0, it_count0, done0, coeff0)
+        q_prev_f, q_curr_f, beta_prev_f, alpha_f, beta_f, basis_f, rel_change_f, iters_used, done_f, coeff = lax.fori_loop(
             0, iters, body, init_state
         )
         del q_prev_f, q_curr_f, beta_prev_f, done_f
 
         active_dim = jnp.maximum(jnp.array(1, dtype=jnp.int32), iters_used)
-        coeff = _sqrt_coeff(alpha_f, beta_f, active_dim)
         coeff_mask = coeff * (diag_idx < active_dim).astype(REAL_DTYPE)
         approx = beta0 * jnp.einsum('i,i...->...', coeff_mask, basis_f)
         return approx, rel_change_f, iters_used
