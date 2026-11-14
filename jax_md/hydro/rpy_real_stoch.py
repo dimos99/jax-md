@@ -84,7 +84,8 @@ def lanczos_sqrt_mv(matvec: Callable[[object, jnp.ndarray], jnp.ndarray],
                     *,
                     iters: int = 10,
                     tol: float = 1e-3,
-                    return_info: bool = False):
+                    return_info: bool = False,
+                    sample_map: Optional[Callable[[object, jnp.ndarray], jnp.ndarray]] = None):
     """
     Approximate ``(M)^{1/2} v`` with a Lanczos projection (Chow & Saad, 2014, Eq. (2.6)).
 
@@ -99,15 +100,31 @@ def lanczos_sqrt_mv(matvec: Callable[[object, jnp.ndarray], jnp.ndarray],
     iters : int, optional
         Maximum Lanczos iterations (dimension of Krylov space). Must be positive.
     tol : float, optional
-        Relative tolerance used for convergence monitoring. Outside of JIT, a
-        ``RuntimeError`` is raised if the final iterate fails to satisfy the
-        tolerance (mirrors the stopping criterion suggested by Chow & Saad,
-        *SIAM J. Sci. Comput.* 36(2), 2014). Inside JIT, the function returns
-        the best-effort approximation; callers can request diagnostics via
-        ``return_info`` to monitor convergence.
+        Tolerance on the relative change between consecutive iterates (the
+        error estimate of Chow & Saad, *SIAM J. Sci. Comput.* 36(2), 2014,
+        Sec. 4.1; see ``sample_map`` for the norm). This is a convergence
+        heuristic, not an error bound: the true error can exceed ``tol`` when
+        convergence is slow. Outside of JIT, a ``RuntimeError`` is raised if
+        the final iterate fails to satisfy the tolerance. Inside JIT, the
+        function returns the best-effort approximation; callers can request
+        diagnostics via ``return_info`` to monitor convergence.
     return_info : bool, optional
         If ``True``, also return ``(rel_change, iters_used, converged)`` for
         convergence monitoring (useful inside JIT where exceptions are disallowed).
+    sample_map : callable, optional
+        Linear map ``sample_map(params, x)`` from the coordinates of ``matvec``
+        to those of the final sample. For a preconditioned operator
+        ``G M G^T`` this is ``G^{-1}``, and the stopping test then compares the
+        consecutive mapped samples of Chow & Saad,
+
+            ``|y_m - y_{m-1}| / |y_m| <= tol``,
+            ``y_m = G^{-1} |v| Q_m sqrt(T_m) e_1``.
+
+        The map enters only the stopping test: the returned approximation stays
+        in the coordinates of ``matvec`` and the caller maps it back. With the
+        default ``None`` the test compares the projection coefficients
+        ``sqrt(T_m) e_1``, which gives the same relative change for an
+        orthonormal Lanczos basis and a scalar ``G`` but not for a general one.
 
     Returns
     -------
@@ -162,15 +179,21 @@ def lanczos_sqrt_mv(matvec: Callable[[object, jnp.ndarray], jnp.ndarray],
         it_count0 = jnp.array(0, dtype=jnp.int32)
         done0 = jnp.array(False)
         coeff0 = jnp.zeros((iters,), dtype=REAL_DTYPE)
+        # Previous mapped sample, carried only for the ``sample_map`` test.
+        if sample_map is None:
+            mapped0 = jnp.zeros((), dtype=REAL_DTYPE)
+        else:
+            mapped0 = jnp.zeros_like(
+                jnp.asarray(sample_map(params, q_curr), dtype=REAL_DTYPE))
 
         def body(k, state):
-            q_prev_i, q_curr_i, beta_prev_i, alpha_arr_i, beta_arr_i, basis_i, rel_change_i, it_count_i, done_i, coeff_i = state
+            q_prev_i, q_curr_i, beta_prev_i, alpha_arr_i, beta_arr_i, basis_i, rel_change_i, it_count_i, done_i, coeff_i, mapped_i = state
 
             def _skip(vals):
                 return vals
 
             def _step(vals):
-                q_prev_s, q_curr_s, beta_prev_s, alpha_arr_s, beta_arr_s, basis_s, _, it_count_s, _, coeff_prev = vals
+                q_prev_s, q_curr_s, beta_prev_s, alpha_arr_s, beta_arr_s, basis_s, _, it_count_s, _, coeff_prev, mapped_prev = vals
                 basis_s = basis_s.at[k].set(q_curr_s)
 
                 w = matvec(params, q_curr_s)
@@ -192,23 +215,46 @@ def lanczos_sqrt_mv(matvec: Callable[[object, jnp.ndarray], jnp.ndarray],
                 # the same padded tridiagonal matrix a second time.
                 coeff_curr = _sqrt_coeff(alpha_arr_s, beta_arr_s, it_count_new)
 
-                def _compute_rel(_):
-                    diff = coeff_curr - coeff_prev
-                    numer = jnp.sqrt(jnp.maximum(
-                        jnp.real(jnp.vdot(diff, diff)),
-                        jnp.array(0.0, dtype=REAL_DTYPE)))
-                    denom = jnp.sqrt(jnp.maximum(
-                        jnp.real(jnp.vdot(coeff_curr, coeff_curr)),
-                        jnp.array(0.0, dtype=REAL_DTYPE)))
-                    denom = jnp.maximum(denom, jnp.asarray(1e-12, dtype=REAL_DTYPE))
-                    return numer / denom
+                if sample_map is None:
+                    mapped_curr = mapped_prev
 
-                rel_change_new = lax.cond(
-                    it_count_new > 1,
-                    _compute_rel,
-                    lambda _: jnp.asarray(jnp.inf, dtype=REAL_DTYPE),
-                    operand=None,
-                )
+                    def _compute_rel(_):
+                        diff = coeff_curr - coeff_prev
+                        numer = jnp.sqrt(jnp.maximum(
+                            jnp.real(jnp.vdot(diff, diff)),
+                            jnp.array(0.0, dtype=REAL_DTYPE)))
+                        denom = jnp.sqrt(jnp.maximum(
+                            jnp.real(jnp.vdot(coeff_curr, coeff_curr)),
+                            jnp.array(0.0, dtype=REAL_DTYPE)))
+                        denom = jnp.maximum(denom, jnp.asarray(1e-12, dtype=REAL_DTYPE))
+                        return numer / denom
+
+                    rel_change_new = lax.cond(
+                        it_count_new > 1,
+                        _compute_rel,
+                        lambda _: jnp.asarray(jnp.inf, dtype=REAL_DTYPE),
+                        operand=None,
+                    )
+                else:
+                    # Chow & Saad Sec. 4.1: compare consecutive samples after
+                    # undoing the preconditioning. The common factor |v| is
+                    # dropped, and the ratio carries no absolute floor because
+                    # the mapped sample has the caller's units. A map that
+                    # annihilates the whole sample gives 0/0, i.e. no change.
+                    mapped_curr = jnp.asarray(
+                        sample_map(params, jnp.einsum(
+                            'i,i...->...', coeff_curr, basis_s)),
+                        dtype=REAL_DTYPE)
+                    numer = _vec_norm(mapped_curr - mapped_prev)
+                    denom = _vec_norm(mapped_curr)
+                    positive = denom > 0.0
+                    rel_mapped = jnp.where(
+                        positive,
+                        numer / jnp.where(positive, denom, jnp.ones_like(denom)),
+                        jnp.where(numer > 0.0, jnp.inf, 0.0).astype(REAL_DTYPE))
+                    rel_change_new = jnp.where(
+                        it_count_new > 1, rel_mapped,
+                        jnp.asarray(jnp.inf, dtype=REAL_DTYPE))
                 # Lanczos breakdown (beta ~ 0) means the Krylov space is
                 # M-invariant, so the projection *is* sqrt(M) v exactly. That
                 # is exact termination, not a failure to converge -- report it
@@ -232,20 +278,21 @@ def lanczos_sqrt_mv(matvec: Callable[[object, jnp.ndarray], jnp.ndarray],
                     it_count_new,
                     done_new,
                     coeff_curr,
+                    mapped_curr,
                 )
 
             return lax.cond(
                 done_i,
                 _skip,
                 _step,
-                (q_prev_i, q_curr_i, beta_prev_i, alpha_arr_i, beta_arr_i, basis_i, rel_change_i, it_count_i, done_i, coeff_i),
+                (q_prev_i, q_curr_i, beta_prev_i, alpha_arr_i, beta_arr_i, basis_i, rel_change_i, it_count_i, done_i, coeff_i, mapped_i),
             )
 
-        init_state = (q_prev, q_curr, beta_prev, alphas, betas, basis, rel_change0, it_count0, done0, coeff0)
-        q_prev_f, q_curr_f, beta_prev_f, alpha_f, beta_f, basis_f, rel_change_f, iters_used, done_f, coeff = lax.fori_loop(
+        init_state = (q_prev, q_curr, beta_prev, alphas, betas, basis, rel_change0, it_count0, done0, coeff0, mapped0)
+        q_prev_f, q_curr_f, beta_prev_f, alpha_f, beta_f, basis_f, rel_change_f, iters_used, done_f, coeff, mapped_f = lax.fori_loop(
             0, iters, body, init_state
         )
-        del q_prev_f, q_curr_f, beta_prev_f, done_f
+        del q_prev_f, q_curr_f, beta_prev_f, done_f, mapped_f
 
         active_dim = jnp.maximum(jnp.array(1, dtype=jnp.int32), iters_used)
         coeff_mask = coeff * (diag_idx < active_dim).astype(REAL_DTYPE)
@@ -315,9 +362,10 @@ def sample_mr_sqrt_precond(key: jax.Array,
     iters : int, optional
         Maximum number of Lanczos iterations (default 10).
     tol : float, optional
-        Convergence tolerance (default 1e-3). Monitors the change in approximation
-        between consecutive iterations and enforces it as described in
-        ``lanczos_sqrt_mv``.
+        Convergence tolerance (default 1e-3). Monitors the relative change of
+        the sample between consecutive iterations, measured after applying
+        ``G^{-1}`` (Chow & Saad, 2014, Sec. 4.1), and enforces it as described
+        in ``lanczos_sqrt_mv``.
     return_info : bool, optional
         If True, also return convergence diagnostics from ``lanczos_sqrt_mv``.
 
@@ -340,19 +388,25 @@ def sample_mr_sqrt_precond(key: jax.Array,
         m_x = mr_matvec(st, pos, x_phys)
         return diag * m_x if use_state_diagonal else pc.apply(m_x)
 
+    def unprecondition(mv_params, x):
+        _, _, pc, diag = mv_params
+        return x / diag if use_state_diagonal else pc.solve(x)
+
+    # With G = I the coefficient test already measures the sample change.
+    is_identity = (not use_state_diagonal
+                   and precond.solve is _IDENTITY_PRECONDITIONER.solve)
+
     mv_params = (state, positions, precond, state_diagonal)
     lanczos_out = lanczos_sqrt_mv(
-        mv, mv_params, noise, iters=iters, tol=tol, return_info=return_info)
+        mv, mv_params, noise, iters=iters, tol=tol, return_info=return_info,
+        sample_map=None if is_identity else unprecondition)
 
     if return_info:
         precond_sample, rel_change, iters_used, converged = lanczos_out
-        sample = (precond_sample / state_diagonal if use_state_diagonal
-                  else precond.solve(precond_sample))
-        return sample, rel_change, iters_used, converged
+        return (unprecondition(mv_params, precond_sample),
+                rel_change, iters_used, converged)
 
-    precond_sample = lanczos_out
-    return (precond_sample / state_diagonal if use_state_diagonal
-            else precond.solve(precond_sample))
+    return unprecondition(mv_params, lanczos_out)
 
 
 @partial(jax.jit, static_argnames=('iters', 'tol', 'return_info'))

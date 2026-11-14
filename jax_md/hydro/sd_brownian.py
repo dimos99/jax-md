@@ -407,8 +407,12 @@ def _make_lanczos_nearfield_brownian_sampler(
   @jax.jit
   def sampler(key):
     noise = jax.random.normal(key, (6 * N,), dtype=REAL_DTYPE)
+    # Stop on the relative change of the unwound force ``Proj * D * z`` (Chow &
+    # Saad 2014, Sec. 4.1), not of the preconditioned iterate: ``D`` is not
+    # scalar, and the neighborless rows that ``Proj`` discards must not count.
     z, change, count, ok = lanczos_sqrt_mv(
-        apc, None, noise, iters=iters, tol=tol, return_info=True)
+        apc, None, noise, iters=iters, tol=tol, return_info=True,
+        sample_map=lambda _params, x: proj * D * x)
     # Unwind: F = sqrt(c) * Proj * D * z.  Cov(F) = c * Proj (R+Shift) Proj
     # = c * R^nf_FU exactly (Proj annihilates the Shift rows; R vanishes there).
     force = scale * (proj * D * z).reshape(N, 6)

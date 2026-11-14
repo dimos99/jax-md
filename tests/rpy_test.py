@@ -1338,3 +1338,77 @@ def test_lanczos_breakdown_is_exact_termination_not_failure():
       return_info=True)
   assert bool(converged) and float(rel_change) == 0.0
   np.testing.assert_allclose(np.asarray(approx), 0.0, atol=atol)
+
+
+def test_lanczos_sample_map_stops_on_mapped_sample_change():
+  """With ``sample_map`` the stopping test compares consecutive samples after
+  undoing the preconditioning (Chow & Saad 2014, Sec. 4.1), not the projection
+  coefficients.
+
+  The operator is tridiagonal and the start vector is ``e_1``, so the Lanczos
+  basis is the coordinate basis and ``T_m`` is the leading block: iterate ``m``
+  is ``sqrt(B[:m, :m]) e_1`` padded with zeros. A diagonal map then weights
+  individual Krylov directions, and the two criteria stop at different steps.
+  """
+  from jax_md.hydro.rpy_real_stoch import lanczos_sqrt_mv
+
+  n, tol = 8, 1e-3
+  matrix_np = (np.diag(np.full(n, 2.0)) + np.diag(np.full(n - 1, 0.4), 1)
+               + np.diag(np.full(n - 1, 0.4), -1))
+  matrix = jnp.asarray(matrix_np, dtype=_dtype())
+  vector = jnp.zeros((n,), dtype=_dtype()).at[0].set(1.0)
+
+  iterates = np.zeros((n, n))
+  for m in range(1, n + 1):
+    values, vectors = np.linalg.eigh(matrix_np[:m, :m])
+    iterates[m - 1, :m] = vectors @ (np.sqrt(values) * vectors[0])
+
+  def expected_stop(weights):
+    mapped = weights * iterates
+    changes = (np.linalg.norm(mapped[1:] - mapped[:-1], axis=1)
+               / np.linalg.norm(mapped[1:], axis=1))
+    # Keep the comparison away from the tolerance, where rounding decides.
+    assert np.all(np.abs(changes / tol - 1.0) > 0.05)
+    step = int(np.argmax(changes <= tol))
+    return step + 2, changes[step], mapped[step + 1]
+
+  def run(sample_map, compiled):
+    def call(v):
+      return lanczos_sqrt_mv(lambda m, x: m @ x, matrix, v, iters=n, tol=tol,
+                             return_info=True, sample_map=sample_map)
+    return (jax.jit(call) if compiled else call)(vector)
+
+  rtol = 1e-9 if jax.config.jax_enable_x64 else 2e-4
+  ones = np.ones(n)
+  amplify_tail = np.array([1.0, 1.0] + [100.0] * (n - 2))
+  suppress_tail = np.array([100.0] + [1.0] * (n - 1))
+  coefficient_stop = expected_stop(ones)[0]
+  stops = {}
+  for name, weights in (('amplify', amplify_tail), ('suppress', suppress_tail),
+                        ('scalar', 100.0 * ones)):
+    count_ref, change_ref, sample_ref = expected_stop(weights)
+    weights_j = jnp.asarray(weights, dtype=_dtype())
+    for compiled in (False, True):
+      approx, change, count, ok = run(lambda _p, x: weights_j * x, compiled)
+      assert bool(ok) and int(count) == count_ref
+      np.testing.assert_allclose(float(change), change_ref, rtol=1e3 * rtol)
+      # The returned iterate stays in the coordinates of ``matvec``.
+      np.testing.assert_allclose(weights * np.asarray(approx), sample_ref,
+                                 rtol=rtol, atol=rtol)
+    stops[name] = count_ref
+
+  # A scalar map leaves the relative change, and hence the stop, unchanged.
+  default = run(None, True)
+  assert int(default[2]) == coefficient_stop == stops['scalar']
+  # A non-scalar map moves the stop in either direction.
+  assert stops['suppress'] < coefficient_stop < stops['amplify']
+
+  # A map that annihilates the sample reports no change rather than NaN, and a
+  # zero right-hand side still terminates cleanly.
+  approx, change, count, ok = run(lambda _p, x: 0.0 * x, True)
+  assert bool(ok) and float(change) == 0.0 and int(count) == 2
+  assert bool(jnp.all(jnp.isfinite(approx)))
+  approx, change, count, ok = lanczos_sqrt_mv(
+      lambda m, x: m @ x, matrix, jnp.zeros_like(vector), iters=n, tol=tol,
+      return_info=True, sample_map=lambda _p, x: 100.0 * x)
+  assert bool(ok) and int(count) == 0 and not bool(jnp.any(approx))

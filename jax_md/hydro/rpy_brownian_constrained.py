@@ -101,7 +101,10 @@ def make_real_grand_slip_sampler(
 
   Returns ``sampler(key) -> (U_half (N, 3), D_half (N, 3, 3), info)`` where
   the pair has covariance ``M^(r)_grand`` and ``info`` carries the Lanczos
-  diagnostics ``rel_change`` / ``iters`` / ``converged``.
+  diagnostics ``rel_change`` / ``iters`` / ``converged``.  ``rel_change`` is
+  the relative change between consecutive samples after undoing the
+  preconditioning (Chow & Saad 2014, Sec. 4.1), measured in the Euclidean norm
+  of the flat orthonormal coordinates.
   """
   positions = jnp.asarray(positions, dtype=REAL_DTYPE)
   if preconditioner is None:
@@ -120,7 +123,8 @@ def make_real_grand_slip_sampler(
         key, shape=positions.shape[:-1] + (11,), dtype=REAL_DTYPE)
     approx, rel_change, iters_used, converged = lanczos_sqrt_mv(
         mv, (real_state, positions), noise,
-        iters=iters, tol=tol, return_info=True)
+        iters=iters, tol=tol, return_info=True,
+        sample_map=lambda _params, x: pc.solve(x))
     U_half, D_half = flat_to_grand(pc.solve(approx))
     info = {
         'real_sqrt_rel_change': rel_change,
