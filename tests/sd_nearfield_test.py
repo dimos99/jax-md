@@ -1,7 +1,6 @@
 """Deterministic validation of the near-field lubrication resistance R^nf.
 
-Phase 1 (monodisperse, no Brownian, no saddle solve).  See
-``/Users/Aslan016/.claude/plans/phase-1-near-field-async-cascade.md``.
+Monodisperse spheres; no Brownian forces and no saddle solve.
 
 Validation layers, weakest-pin caveats noted inline:
   #1  structural: basis orthonormality, Caveat A (scalars -> 0 at r=4a),
@@ -12,8 +11,8 @@ Validation layers, weakest-pin caveats noted inline:
       forms (implementation-equivalence, NOT an external pin).
   #3  units/prefactor: FU prefactor pinned externally by the analytic squeeze
       asymptotic; far-field reduction trend near r=4a (internal).
-  #4  EXTERNAL GATE (deferred): analytic Jeffrey-Onishi two-body resistance.
-      xfail(strict) -- a Phase-2 entry blocker, never silently "done".
+The two-sphere grand resistance is pinned against independent
+Townsend/Wilson values in ``sd_test.py``.
 """
 
 import jax
@@ -162,7 +161,7 @@ def test_nearfield_scalars_vanish_at_cutoff():
 def test_resistance_table_metadata_loaded_from_archive():
   """Table spacing metadata lives in the artifact; runtime clamp policy does not."""
   table = nf_table.load_resistance_table()
-  with np.load(nf_table._DATA_PATH, allow_pickle=True) as npz:
+  with np.load(nf_table._TABLE_PATH, allow_pickle=True) as npz:
     assert 'regularization_index' not in npz.files
     np.testing.assert_allclose(np.asarray(table.xi_min), npz['xi_min'])
     np.testing.assert_allclose(np.asarray(table.dr), npz['dr'])
@@ -281,10 +280,14 @@ def _apply_path_check(box_matrix):
   box = np.array(box_matrix)
   dense = _explicit_dense(R, box, a, eta)
   gf_ref = (dense @ np.array(gv).reshape(-1)).reshape(4, 11)
-  np.testing.assert_allclose(gf, gf_ref, atol=1e-9, rtol=0.0)
+  # Particles 0 and 1 overlap (r = 1.72a), so their pair sits on the
+  # lubrication clamp row and the entries reach ~1e8: compare relative to the
+  # operator scale, not to an absolute floor.
+  scale = np.abs(dense).max()
+  np.testing.assert_allclose(gf, gf_ref, atol=1e-13 * scale, rtol=0.0)
   # global operator symmetric + PSD
   assert np.linalg.norm(dense - dense.T) / np.linalg.norm(dense) < 1e-10
-  assert np.linalg.eigvalsh(0.5 * (dense + dense.T)).min() >= -1e-9
+  assert np.linalg.eigvalsh(0.5 * (dense + dense.T)).min() >= -1e-13 * scale
 
 
 def test_apply_matches_explicit_dense_periodic():
@@ -458,16 +461,3 @@ def test_farfield_reduction_trend_near_cutoff():
   s_cut = np.array(nf.pair_grand_resistance(
       np.array([1.0, 0.0, 0.0]), 3.999, a, eta))
   assert np.linalg.norm(s_cut) < 1e-2, np.linalg.norm(s_cut)
-
-
-# ===========================================================================
-# #4 EXTERNAL GATE -- deferred Phase-2 entry blocker
-# ===========================================================================
-@pytest.mark.xfail(strict=True, reason='Phase-2 entry gate: analytic '
-                   'Jeffrey-Onishi (1984)/Jeffrey (1992) two-body resistance '
-                   'not yet implemented. Phase 2 must not begin until this '
-                   'passes. See plan Decision 2.')
-def test_isolated_pair_vs_analytic_jeffrey_onishi():
-  raise NotImplementedError(
-      'TODO: implement analytic JO two-body resistance and assert '
-      'R_FU = B^T (M^2B)^-1 B + R^nf reproduces it across separations.')

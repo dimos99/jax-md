@@ -156,9 +156,10 @@ def test_ambient_addback_single_sphere():
   U_inf_expect = jnp.einsum('ij,nj->ni', Lmat, cart)
   assert _rel_err(info['U_inf'], U_inf_expect) < 1e-10
 
-  # Vorticity add-back: simple shear gamma_dot -> Omega_z = gamma_dot/2.
+  # Vorticity add-back: u_x = gamma_dot * y has curl -gamma_dot z, so a
+  # torque-free sphere spins with Omega_z = -gamma_dot/2.
   np.testing.assert_allclose(np.asarray(info['Omega_inf'][0]),
-                             [0.0, 0.0, gdot / 2.0], atol=1e-9)
+                             [0.0, 0.0, -gdot / 2.0], atol=1e-9)
 
   # The Einstein stresslet is positive along the imposed strain (S:E > 0).
   C = stresslet_to_couplet(S5[0])
@@ -236,19 +237,23 @@ def test_sd_with_shear_integrator_runs():
   sched = lambda t: (rate * t, 0.0, 0.0)
 
   disp, shift, box_of = space.shearing(L * jnp.eye(3))
+  # The real-space neighbor list is allocated at the most-sheared box, where
+  # these twelve random particles have fewer pairs within rcut than in the
+  # unsheared box; the default 25% headroom is sized for homogeneous systems.
   init, apply = simulate.sd_with_shear(
       (disp, shift, box_of), energy, 1e-3, 1.0,
-      shear_vector_schedule=sched, tol=None, **_GRID)
+      shear_vector_schedule=sched, tol=None, capacity_multiplier=2.0, **_GRID)
   st = init(jax.random.PRNGKey(1), q)
   for _ in range(5):
     st = apply(st)
 
+  assert not bool(st.diagnostics['ever_failed']), st.diagnostics
   assert int(st.step) == 5
   assert np.isclose(float(st.time), 5e-3)
   assert bool(jnp.all(jnp.isfinite(st.real_position)))
   assert st.stresslet.shape == (12, 5)
-  # Ambient spin: gamma_dot = rate -> Omega_z = rate/2.
-  np.testing.assert_allclose(float(st.omega_inf[2]), rate / 2.0, atol=1e-6)
+  # Ambient spin: gamma_dot = rate -> Omega_z = -rate/2.
+  np.testing.assert_allclose(float(st.omega_inf[2]), -rate / 2.0, atol=1e-6)
 
 
 def test_free_sd_integrator_runs():
