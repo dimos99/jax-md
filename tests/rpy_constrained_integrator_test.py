@@ -301,8 +301,10 @@ def test_explicit_grid_is_not_overridden_by_estimated_theta():
   xi_a, _, P_a, M_a, theta_a, _ = resolve(
       theta=None, xi=None, rcut=None, P=None, Mgrid=None, lattice_extent=None)
   assert theta_a is not None
+  # choose_theta works in the library dtype; float32 agrees to rounding only.
   np.testing.assert_allclose(
-      theta_a, float(choose_theta(P_a, xi_a, float(M_a))), rtol=1e-12)
+      theta_a, float(choose_theta(P_a, xi_a, float(M_a))),
+      rtol=1e-12 if jax.config.jax_enable_x64 else 1e-6)
 
   # An explicit theta is always honoured.
   assert resolve(theta=0.25, **explicit)[4] == 0.25
