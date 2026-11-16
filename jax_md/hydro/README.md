@@ -496,14 +496,13 @@ Full Stokesian Dynamics:
 - `tests/sd_test.py` — one focused suite covering independent near-field
   references, pair and many-body resistance, analytic sphere limits,
   constrained-RPY reduction, implicit/RFD drift contracts, live shear, both public
-  integrators, near-field fast paths and solver reporting. Analytic pair and
-  many-body covariance checks cover the production near-field Brownian sampler
-  in both precisions; it no longer uses a truncated Lanczos square root.
+  integrators, near-field fast paths and solver reporting.
 - `tests/sd_saddle_test.py`, `tests/sd_nearfield_test.py`,
   `tests/sd_brownian_test.py`, `tests/sd_shear_test.py`,
   `tests/sd_pair_sampling_test.py`, `tests/sd_failure_policy_test.py` —
-  per-module checks, including the regression for a pair on the lubrication
-  clamp row.
+  per-module checks, including the analytic pair and many-body covariance of
+  the near-field Brownian sampler in both precisions and the regression for a
+  pair on the lubrication clamp row.
 - `tests/sd_krylov_test.py`, `tests/sd_solver_diagnostics_test.py`,
   `tests/sd_preconditioners_test.py`, `tests/sd_ic0_test.py`,
   `tests/sd_solver_defaults_test.py` — outer solver, convergence verdicts and
