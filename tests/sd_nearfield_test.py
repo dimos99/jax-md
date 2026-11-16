@@ -357,6 +357,50 @@ def test_prepared_blocks_match_core(box_matrix):
                                 np.array(has_neighbor_ref))
 
 
+@pytest.mark.parametrize('box_matrix', [
+    jnp.eye(3) * 20.0,
+    jnp.array([[20.0, 6.0, 2.0],
+               [0.0, 20.0, 3.0],
+               [0.0, 0.0, 20.0]]),
+], ids=['periodic', 'triclinic'])
+def test_directed_edges_of_a_pair_are_exact_transposes(box_matrix):
+  """The two directed edges of a pair carry one pair tensor, bit for bit.
+
+  Fiore & Swan (2019, Sec. 2) build ``R^nf`` as a sum of one resistance tensor
+  per pair, which makes it symmetric. Here every pair is evaluated twice, once
+  per directed edge, so both evaluations must see the same distance and the
+  same table scalars. A minimum-image wrap that is not odd in the displacement
+  rounds the two edges differently, and near contact the ``1/gap`` scalars
+  amplify the difference (per cent in float32). Every block that involves the
+  velocity or the force is therefore compared exactly, with no tolerance. The
+  strain-stresslet block is assembled by a basis contraction that is symmetric
+  only to roundoff, so it is compared to a few ulp.
+  """
+  n = 300
+  R = jnp.asarray(np.random.default_rng(3).uniform(size=(n, 3)))
+  space_fns = space.periodic_general(box_matrix, fractional_coordinates=True)
+  init_fn, apply_fn = nf.build_nearfield_resistance(space_fns, 1.0, 1.0)
+  prepared = apply_fn.prepare(init_fn(R), R)
+
+  cross = np.array(prepared.cross_blocks)
+  live = np.abs(cross).sum(axis=(1, 2)) > 0
+  edge = {(int(i), int(j)): k for k, (i, j) in enumerate(
+      zip(np.array(prepared.receivers), np.array(prepared.senders))) if live[k]}
+  assert len(edge) > 1000
+  for (i, j), k in edge.items():
+    forward, reverse = cross[k], cross[edge[(j, i)]].T
+    np.testing.assert_array_equal(forward[:6], reverse[:6])
+    np.testing.assert_array_equal(forward[:, :6], reverse[:, :6])
+    np.testing.assert_allclose(forward[6:, 6:], reverse[6:, 6:], rtol=0.0,
+                               atol=1e-14 * np.abs(forward).max())
+
+  self_blocks = np.array(prepared.self_blocks)
+  transposed = self_blocks.transpose(0, 2, 1)
+  np.testing.assert_array_equal(self_blocks[:, :6], transposed[:, :6])
+  np.testing.assert_allclose(self_blocks, transposed, rtol=0.0,
+                             atol=1e-14 * np.abs(self_blocks).max())
+
+
 def test_apply_live_shear_matches_static_deformed_box():
   """Raw ``apply_fn``/``diagonal_FU`` under a live ``space.shearing`` box.
 

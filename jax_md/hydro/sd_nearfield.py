@@ -741,8 +741,15 @@ def build_nearfield_resistance(
       flat_mask = neighbor_mask.ravel()
 
     # Minimum-image displacement (handles shear via the live deformed box).
+    # ``delta - round(delta)`` is exactly odd in ``delta``, so the two directed
+    # edges of a pair see the same distance, the same table scalars and
+    # exactly opposite directions: their cross blocks are exact transposes and
+    # ``R^nf`` is the pairwise sum of one pair tensor per pair (Fiore & Swan
+    # 2019, Sec. 2). ``mod(delta + 0.5, 1) - 0.5`` rounds the two edges
+    # differently; near contact the ``1/gap`` scalars amplify that to a
+    # per-cent asymmetry in float32.
     delta_frac = positions_frac[senders] - positions_frac[receivers]
-    delta_frac = jnp.mod(delta_frac + 0.5, 1.0) - 0.5
+    delta_frac = delta_frac - jnp.round(delta_frac)
     rij = space.transform(box_matrix, delta_frac)
     r2 = jnp.sum(rij * rij, axis=-1)
 
