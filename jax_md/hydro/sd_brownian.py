@@ -60,7 +60,6 @@ torque-row assertion is the empirical gate.
 
 from functools import partial
 from typing import Callable, Optional, Tuple
-import os
 import warnings
 
 import jax
@@ -121,31 +120,30 @@ _SHIFT_PATTERN = np.array([1.0, 1.0, 1.0, 4.0 / 3.0, 4.0 / 3.0, 4.0 / 3.0])
 _RFD_CEILING_FRAC = 0.3
 _RFD_FLOOR_F32 = 1e-4
 _RFD_FLOOR_F64 = 1e-5
-# Below this the clamp bounds nothing (float64 defaults to the table's lowest
-# tabulated gap): no corner, but also no bound on pair separation, so no ``eps``
-# is valid for the tightest pairs.  Treat the ceiling as absent rather than warn
-# on a configuration the user never chose.
+# Below this the clamp bounds nothing (``min_gap=0`` in float64 uses the
+# table's lowest tabulated gap): no corner, but also no bound on pair
+# separation, so no ``eps`` is valid for the tightest pairs.  The ceiling is
+# then treated as absent.
 _RFD_CLAMP_ACTIVE_GAP = 1e-6
 
 
-def lubrication_clamp_gap() -> float:
-  """Surface gap (units of ``a``) at the near-field resistance clamp row.
+def lubrication_clamp_gap(min_gap=None) -> float:
+  """Surface gap (units of ``a``) below which the near-field resistance is flat.
 
-  Resolved once at import from the dtype and the ``JAX_MD_SD_MIN_GAP``
-  environment variable; see :mod:`jax_md.hydro.sd_nearfield_table`.
+  The builder argument ``min_gap`` after the default and the float32 floor are
+  applied; see :func:`jax_md.hydro.sd_nearfield_table.resolve_min_gap`.
   """
-  table = nf_table.load_resistance_table()
-  return float(table.dist[nf_table.REGULARIZATION_INDEX]) - 2.0
+  return nf_table.resolve_min_gap(min_gap)
 
 
-def rfd_epsilon_bounds(a) -> Tuple[float, Optional[float], float]:
+def rfd_epsilon_bounds(a, min_gap=None) -> Tuple[float, Optional[float], float]:
   """``(floor, ceiling, clamp_gap)`` for the RFD step at sphere radius ``a``.
 
   ``ceiling`` is ``None`` when no lubrication clamp is active.  ``eps`` is a
   displacement, so both bounds are lengths and scale with ``a``; ``clamp_gap``
   is dimensionless (units of ``a``).
   """
-  clamp_gap = lubrication_clamp_gap()
+  clamp_gap = lubrication_clamp_gap(min_gap)
   floor = float(a) * (_RFD_FLOOR_F32 if REAL_DTYPE == jnp.float32
                       else _RFD_FLOOR_F64)
   if clamp_gap <= _RFD_CLAMP_ACTIVE_GAP:
@@ -153,13 +151,13 @@ def rfd_epsilon_bounds(a) -> Tuple[float, Optional[float], float]:
   return floor, _RFD_CEILING_FRAC * float(a) * clamp_gap, clamp_gap
 
 
-def _resolve_rfd_epsilon(rfd_epsilon, gmres_tol, a):
+def _resolve_rfd_epsilon(rfd_epsilon, gmres_tol, a, min_gap=None):
   """Pick (or validate) the RFD step against the ceiling and floor above.
 
   Returns ``(eps, floor, ceiling, clamp_gap)``.  A user-supplied value is never
   overridden -- only warned about -- so an explicit choice always wins.
   """
-  floor, ceiling, clamp_gap = rfd_epsilon_bounds(a)
+  floor, ceiling, clamp_gap = rfd_epsilon_bounds(a, min_gap)
   # Historical default: FSD ties eps to the solver tolerance.  Kept as the
   # starting point so runs already inside the window are unchanged.
   legacy = max(float(gmres_tol), 1e-4)
@@ -167,23 +165,17 @@ def _resolve_rfd_epsilon(rfd_epsilon, gmres_tol, a):
   eps = float(rfd_epsilon) if supplied else legacy
 
   if ceiling is not None and ceiling < floor:
-    # No valid eps exists -- a clamp problem, not an eps problem.  Name the
-    # clamp's origin: in float32 the default comes from table resolution, so the
-    # user may have chosen nothing.
-    origin = ('the JAX_MD_SD_MIN_GAP setting'
-              if os.environ.get(nf_table._MIN_GAP_ENV)
-              else f'the default {REAL_DTYPE.__name__} table resolution')
+    # No valid eps exists -- a clamp problem, not an eps problem.
     warnings.warn(
-        f"The lubrication clamp gap is {clamp_gap:.2e} (units of a), from "
-        f"{origin}, which is too tight for {REAL_DTYPE.__name__}: the RFD step "
+        f"The lubrication clamp gap min_gap={clamp_gap:.2e} (units of a) is "
+        f"too tight for {REAL_DTYPE.__name__}: the RFD step "
         f"must be below {ceiling:.2e} to resolve the clamp corner but above "
         f"~{floor:.2e} to survive 1/eps amplification of the solve residual. "
         f"No rfd_epsilon satisfies both, so the Brownian drift is unconverged "
         f"for pairs within ~{eps / (_RFD_CEILING_FRAC * float(a)):.1e} of "
-        f"contact. Set JAX_MD_SD_MIN_GAP to at least "
-        f"{floor / (_RFD_CEILING_FRAC * float(a)):.1e} (before the first "
-        f"jax_md.hydro import) to open the window, or proceed knowing the "
-        f"near-contact drift is unresolved.",
+        f"contact. Pass min_gap of at least "
+        f"{floor / (_RFD_CEILING_FRAC * float(a)):.1e} to open the window, or "
+        f"proceed knowing the near-contact drift is unresolved.",
         UserWarning, stacklevel=3)
   elif supplied:
     if ceiling is not None and eps > ceiling:
@@ -193,8 +185,7 @@ def _resolve_rfd_epsilon(rfd_epsilon, gmres_tol, a):
           f"{clamp_gap:.2e}). The RFD probes will straddle the clamp corner, "
           f"which biases the Brownian drift for near-contact pairs by factors "
           f"of 3-40x (over-estimating inside the clamp, under-estimating just "
-          f"outside). Use rfd_epsilon <= {ceiling:.2e}, or raise "
-          f"JAX_MD_SD_MIN_GAP.",
+          f"outside). Use rfd_epsilon <= {ceiling:.2e}, or raise min_gap.",
           UserWarning, stacklevel=3)
     elif eps < floor:
       warnings.warn(
@@ -641,6 +632,7 @@ def build_sd_brownian_step(
     rfd_atol: float = 1e-8,
     r_lub: Optional[float] = None,
     r_p: Optional[float] = None,
+    min_gap: Optional[float] = None,
     mr_iters: int = 50,
     nf_iters: int = 40,
     nf_method: str = 'pair',
@@ -677,6 +669,10 @@ def build_sd_brownian_step(
       retaining deterministic motion and both Brownian-noise contributions.
       Non-default RFD-specific options warn and are ignored on the implicit
       and no-drift paths.
+    min_gap: lubrication clamp, a surface gap in units of ``a`` (default
+      ``1e-3``); see ``build_nearfield_resistance``.  It changes the
+      resistance and its Brownian covariance together, and it sets the
+      ceiling of the RFD step below.
     rfd_epsilon: RFD finite-difference step, used only with
       ``drift_method='rfd'``.  ``None`` takes the FSD convention
       ``max(gmres_tol, 1e-4)`` clipped into the window from
@@ -790,7 +786,7 @@ def build_sd_brownian_step(
     # Resolve eps inside [floor, ceiling]; see the block comment above
     # ``_RFD_CEILING_FRAC``.
     (rfd_epsilon, _rfd_floor, _rfd_ceiling,
-     _rfd_clamp_gap) = _resolve_rfd_epsilon(rfd_epsilon, gmres_tol, a)
+     _rfd_clamp_gap) = _resolve_rfd_epsilon(rfd_epsilon, gmres_tol, a, min_gap)
     # Bound the RFD GMRES budget in BOTH precisions, independently of the main
     # solve's (larger) budget. Their true residuals are now checked so a
     # truncated RFD solve participates in the step failure policy.
@@ -823,12 +819,12 @@ def build_sd_brownian_step(
     rfd_epsilon = None
     _rfd_floor = None
     _rfd_ceiling = None
-    _rfd_clamp_gap = lubrication_clamp_gap()
+    _rfd_clamp_gap = lubrication_clamp_gap(min_gap)
 
   saddle_init_fn, solve_fn = build_saddle_solve(
       space_fns, a, eta,
       xi=xi, n_particles=n_particles, phi=phi,
-      r_lub=r_lub, r_p=r_p, gmres_tol=gmres_tol,
+      r_lub=r_lub, r_p=r_p, min_gap=min_gap, gmres_tol=gmres_tol,
       **rpy_kwargs)
   shift_fn = space_fns[1]
   # The RFD displaced solves reuse the neighbor lists built at ``q`` (no rebuild

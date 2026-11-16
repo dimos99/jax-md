@@ -160,10 +160,11 @@ Both identities are checked exactly in `tests/sd_preconditioners_test.py`.
 **Limitations.** A fixed polynomial cannot resolve modes far below the bulk
 of the spectrum:
 
-- *Overlapping pairs.* A pair that takes the resistance of the smallest
-  tabulated gap (`1e-8` in float64) makes `hi/lo` so large that `cheb` can
-  fail to converge. The failure is reported, never accepted. Raise
-  `JAX_MD_SD_MIN_GAP` or use `jacobi` or `cg` for such configurations.
+- *A very small lubrication clamp.* With `min_gap=0` in float64 an
+  overlapping pair takes the resistance of the smallest tabulated gap
+  (`1e-8`), which makes `hi/lo` so large that `cheb` can fail to converge.
+  The failure is reported, never accepted. Keep `min_gap` near its default
+  or use `jacobi` or `cg` for such configurations.
 - *Gels and aggregates.* Rigid motions of whole clusters give many small
   eigenvalues. `cg` then needs far fewer outer iterations than `cheb`.
 
@@ -250,11 +251,10 @@ completes every restart cycle and so usually lands far below `gmres_tol`;
 The reference FSD code stops on a left-preconditioned residual, so equal
 nominal tolerances do not imply equal accuracy.
 
-**Lubrication regularisation is part of the model.** `JAX_MD_SD_MIN_GAP`
-(set before importing `jax_md.hydro`) raises the smallest surface gap, in
-units of `a`, at which the resistance is evaluated; the value is rounded up to
-an available table row. It changes the physical resistance and its Brownian
-covariance, unlike a preconditioner. Hold it fixed when comparing
+**Lubrication regularisation is part of the model.** The builder argument
+`min_gap` (default `1e-3`, in units of `a`) is the smallest surface gap at
+which the resistance is evaluated. It changes the physical resistance and its
+Brownian covariance, unlike a preconditioner. Hold it fixed when comparing
 preconditioners.
 
 ## Choosing a preconditioner

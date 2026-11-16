@@ -168,10 +168,11 @@ def test_resistance_table_metadata_loaded_from_archive():
 
 
 def test_nearfield_interpolation_uses_full_table():
-  """Gaps below FSD's roughness row should use the committed table."""
+  """With ``min_gap=0``, gaps below FSD's roughness row use the committed table."""
   table = nf_table.load_resistance_table()
   r = jnp.asarray([table.dist[0]])
-  scal = np.asarray(nf_table.interpolate_scalars(r, 1.0, table))[0]
+  scal = np.asarray(nf_table.interpolate_scalars(
+      r, 1.0, table, min_gap=0.0))[0]
   np.testing.assert_allclose(scal, np.asarray(table.vals[0]), rtol=0.0,
                              atol=1e-12)
   xa11 = nf_table.COLUMN_INDEX['XA11']

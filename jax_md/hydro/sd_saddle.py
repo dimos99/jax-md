@@ -534,6 +534,7 @@ def build_saddle_solve(
     gmres_solve_method: str = 'batched',
     r_lub: Optional[float] = None,
     r_p: Optional[float] = None,
+    min_gap: Optional[float] = None,
     preconditioner: str = 'cheb',
     inner_cg_tol: float = 1e-3,
     inner_cg_maxiter: Optional[int] = None,
@@ -589,6 +590,11 @@ def build_saddle_solve(
     r_lub: near-field cutoff (default ``4a``).
     r_p: near-field truncation for IC(0) and inner-CG Schur approximations
       (default ``2.1a``).
+    min_gap: lubrication clamp, a surface gap in units of ``a`` (default
+      ``1e-3``): pairs closer than it take the resistance at that gap.  It
+      is part of the physical model, and it bounds the near-contact
+      stiffness and therefore the conditioning of the solve.  See
+      ``build_nearfield_resistance``.
     inner_cg_tol, inner_cg_maxiter: relative true-residual target and iteration
       budget per close-pair Schur application. Defaults are 1e-3 and 10*(6N).
       Nonpositive curvature or nonfinite inner arithmetic is reported as an
@@ -747,6 +753,7 @@ def build_saddle_solve(
   nf_init, nf_apply = build_nearfield_resistance(
       space_fns, a, eta,
       r_lub=r_lub,
+      min_gap=min_gap,
       fractional_coordinates=fractional_coordinates,
       capacity_multiplier=float(nf_capacity_multiplier),
       extra_capacity=int(nf_extra_capacity),
@@ -1042,7 +1049,8 @@ def build_saddle_solve(
     if pc == 'ic0' and not zero_nearfield:
       ic0_obj = (ic0 if ic0 is not None
                  else build_ic0_from_state(state, a, eta, r_p=r_p,
-                                           zeta=drag.rigid))
+                                           zeta=drag.rigid,
+                                           min_gap=min_gap))
       return _body_impl(
           state, positions_frac, fp6, e5, E_inf_mat, L_inf_mat, current_box,
           slip_arr, extra, x0,
@@ -1269,7 +1277,8 @@ def build_saddle_solve(
       host_factor = None
       if preconditioner == 'ic0':
         host_factor = build_ic0_from_state(state, a, eta, r_p=r_p,
-                                           zeta=drag.rigid)
+                                           zeta=drag.rigid,
+                                           min_gap=min_gap)
         diag['relaxed'] = host_factor.relaxed
       inverse = sd_preconditioners.build(
           preconditioner, drag=drag, b_apply=b_apply, bt_apply=bt_apply,
@@ -1312,6 +1321,7 @@ def build_saddle_solve(
   solve_fn.zeta = zeta
   solve_fn.drag = drag
   solve_fn.r_p = r_p
+  solve_fn.min_gap = nf_apply.min_gap
   # Exposed for the Phase-3 Brownian builder (sd_brownian.py): the resolved
   # Ewald split, the near-field apply, and the physical scales.
   solve_fn.xi = xi

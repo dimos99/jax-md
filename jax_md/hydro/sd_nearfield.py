@@ -566,6 +566,7 @@ def build_nearfield_resistance(
     eta,
     *,
     r_lub: Optional[float] = None,
+    min_gap: Optional[float] = None,
     fractional_coordinates: bool = True,
     dr_threshold: Optional[float] = None,
     capacity_multiplier: float = 1.25,
@@ -580,6 +581,11 @@ def build_nearfield_resistance(
     space_fns: ``(displacement_fn, shift_fn)`` or ``+(box_fn)`` for shearing.
     a, eta: sphere radius and viscosity.
     r_lub: lubrication cutoff (default ``4a``).
+    min_gap: lubrication clamp, a surface gap in units of ``a`` (default
+      ``1e-3``). Pairs closer than it, overlapping pairs included, take the
+      resistance at exactly that gap. ``0`` uses the whole table in
+      float64; float32 never goes below ``1e-5``. See
+      :func:`sd_nearfield_table.resolve_min_gap`.
     fractional_coordinates: positions in ``[0,1)^d`` (default) or real.
     dr_threshold, capacity_multiplier, disable_cell_list: neighbor-list knobs.
       NOTE ``capacity_multiplier`` means something different for the two
@@ -759,7 +765,7 @@ def build_nearfield_resistance(
     safe_r = jnp.where(edge_mask, jnp.sqrt(jnp.maximum(r2, 1e-30)), 1.0)
     rhat = jnp.where(edge_mask[:, None], rij / safe_r[:, None], 0.0)
 
-    scalars = nf_table.interpolate_scalars(safe_r, a, table)
+    scalars = nf_table.interpolate_scalars(safe_r, a, table, min_gap=min_gap)
     scalars = jnp.where(edge_mask[:, None], scalars, 0.0)
     return receivers, senders, rhat, scalars, edge_mask, N
 
@@ -958,6 +964,7 @@ def build_nearfield_resistance(
   apply_fn.apply_blocks_FU = apply_prepared_blocks_FU
   apply_fn.prepared_diag_FU = prepared_diag_FU
   apply_fn.prepared_cheb_upper_FU = prepared_cheb_upper_FU
+  apply_fn.min_gap = nf_table.resolve_min_gap(min_gap)
 
   return init_fn, apply_fn
 
@@ -965,7 +972,7 @@ def build_nearfield_resistance(
 # ---------------------------------------------------------------------------
 # Test / introspection helpers
 # ---------------------------------------------------------------------------
-def pair_grand_resistance(rhat, r, a, eta):
+def pair_grand_resistance(rhat, r, a, eta, *, min_gap=None):
   """Dense per-pair 22x22 grand near-field resistance for a single pair.
 
   Returns the symmetric ``(22, 22)`` block
@@ -976,7 +983,7 @@ def pair_grand_resistance(rhat, r, a, eta):
   rhat = jnp.asarray(rhat, dtype=REAL_DTYPE)[None, :]
   r = jnp.asarray(r, dtype=REAL_DTYPE).reshape((1,))
   table = nf_table.load_resistance_table()
-  scal = nf_table.interpolate_scalars(r, a, table)
+  scal = nf_table.interpolate_scalars(r, a, table, min_gap=min_gap)
   # Edge i<-j uses rhat (i->j); edge j<-i uses -rhat.
   R_self_ij, R_cross_ij = _build_pair_operators(rhat, scal, a, eta)
   R_self_ji, R_cross_ji = _build_pair_operators(-rhat, scal, a, eta)

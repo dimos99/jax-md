@@ -440,7 +440,7 @@ solves without an integrator.
 **Read [`STOKESIAN_DYNAMICS.md`](STOKESIAN_DYNAMICS.md) before modifying any
 `sd_*` module.** It documents the three coordinate spaces, the sign conventions
 that differ from the reference FSD C++/CUDA code, the preconditioner options,
-the validation tests, and the tuning knobs (`JAX_MD_SD_MIN_GAP`, GMRES
+the validation tests, and the tuning knobs (`min_gap`, GMRES
 tolerances, neighbor-list capacity).
 
 ## Implementation Details

@@ -366,19 +366,17 @@ offline comparison input through `--legacy-reference`.
 
 FSD's CUDA kernels clamp very small gaps to row 232 of the legacy table,
 corresponding to a roughness-regularized distance near `s = 2.000997`. This JAX
-implementation uses the full production table from row 0 in float64.
+implementation takes the clamp as an argument, `min_gap`: a surface gap in
+units of the radius `a`, with a default of `1e-3`, close to the FSD value.
 
-This is an intentional difference. In float64 the runtime applies no additional
-roughness clamp beyond the production table's minimum gap of `1e-8`. In
-float32, `REGULARIZATION_INDEX` selects the first row at or above a gap of
-`1e-5`, avoiding unresolved center-to-center spacing near `r/a = 2`.
-
-Set `JAX_MD_SD_MIN_GAP` before importing `jax_md.hydro` to raise this minimum
-gap. Its value is the surface gap in units of the radius `a`; the code respects
-the precision floor and rounds upward to the next available table row. For
-example, `JAX_MD_SD_MIN_GAP=0.001` selects a gap near `0.00100896` in the
-committed table. Below that gap the resistance is constant. This changes both
-the physical resistance and its Brownian covariance.
+Pairs closer than `min_gap`, overlapping pairs included, take the resistance
+evaluated at exactly that gap, so below it the resistance is constant. Pass
+`min_gap` to `build_nearfield_resistance`, `build_saddle_solve`,
+`build_sd_brownian_step` or the `simulate.sd` integrators. `min_gap=0` uses
+the whole table, down to its minimum gap of `1e-8`, in float64. In float32 the
+clamp is never below `1e-5`, which avoids unresolved center-to-center spacing
+near `r/a = 2`. The clamp changes both the physical resistance and its
+Brownian covariance.
 
 ### Interpolation
 
@@ -1002,7 +1000,7 @@ In this repo it is concentrated in `sd_nearfield.py`, `sd_saddle.py`, and
 | --- | --- | --- |
 | Runtime | C++/CUDA/HOOMD, cuFFT/cuBLAS/cuSPARSE/CUSP. | JAX arrays and transformations, with SciPy only for optional host `ic0`. |
 | Near-field table | Hard-coded arrays in `Stokes_ResistanceTable.cc`. | Regenerated from Townsend/Wilson expressions in `resistance_table.npz`; extracted `resistance_table_legacy.npz` is a regression reference. |
-| Small-gap regularization | Production kernels clamp near contact to row 232. | Uses full committed table from row 0; clipping policy is explicit. |
+| Small-gap regularization | Production kernels clamp near contact to row 232 (gap near `1e-3`). | Clamp is the argument `min_gap`, default `1e-3`; `min_gap=0` uses the full committed table. |
 | Near-field kernels | Separate `RFU`, `RFE`, `RSU`, `RSE` CUDA kernels. | One unified pair-operator builder over `[U, Omega, E] -> [F, L, S]`. |
 | Moment basis | FSD arrays are organized as force/torque/stresslet blocks. | Solver algebra uses orthonormal tensor coordinates for symmetry. |
 | Saddle preconditioner | RCM plus incomplete Cholesky is central. | Default is on-device Chebyshev Schur; optional `ic0` mirrors FSD for validation. |
@@ -1195,9 +1193,9 @@ finite deterministic step. This policy does not change the far-field algorithm,
 solver tolerances, or the physical discretization.
 
 A non-convergence warning on a contact-rich configuration usually indicates
-saddle conditioning rather than an exhausted budget: with no small-gap clamp
-the lubrication resistance diverges as `1/gap`, and raising the iteration cap
-does not help. `JAX_MD_SD_MIN_GAP` is the lever there.
+saddle conditioning rather than an exhausted budget: with a very small
+`min_gap` the lubrication resistance grows as `1/gap`, and raising the
+iteration cap does not help. `min_gap` is the lever there.
 
 The default implicit response and tangent use the main saddle tolerance and
 iteration budget.  There is no `1/eps` amplification or separate drift
@@ -1208,7 +1206,7 @@ float32 the code raises very tight tolerances to a reachable floor.
 ### The RFD step and the lubrication clamp are coupled
 
 This section applies only to `drift_method='rfd'`.  `rfd_epsilon` and
-`JAX_MD_SD_MIN_GAP` are not independent knobs. The RFD drift
+`min_gap` are not independent knobs. The RFD drift
 is a centred finite difference of the saddle solve, so its step is bounded on
 both sides, and the two bounds respond differently to the clamp:
 

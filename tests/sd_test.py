@@ -212,12 +212,14 @@ def test_nearfield_reference_tensor_and_units():
 
   # Deep-gap analytic limits, beyond the range of the legacy FSD table.
   for gap in (2e-8, 5e-7, 2e-6, 2e-5, 5e-5):
-    scalars = np.asarray(nf_table.interpolate_scalars(2.0 + gap, A, table))
+    scalars = np.asarray(nf_table.interpolate_scalars(
+        2.0 + gap, A, table, min_gap=0.0))
     xa11 = scalars[nf_table.COLUMN_INDEX['XA11']]
     assert xa11 == pytest.approx(0.25 / gap, rel=2e-3)
   gaps = np.geomspace(2e-8, 1e-6, 8)
-  ya11 = [np.asarray(nf_table.interpolate_scalars(2.0 + gap, A, table))[
-      nf_table.COLUMN_INDEX['YA11']] for gap in gaps]
+  ya11 = [np.asarray(nf_table.interpolate_scalars(
+      2.0 + gap, A, table, min_gap=0.0))[
+          nf_table.COLUMN_INDEX['YA11']] for gap in gaps]
   assert np.polyfit(np.log(1.0 / gaps), ya11, 1)[0] == pytest.approx(
       1.0 / 6.0, abs=5e-3)
 
@@ -229,7 +231,8 @@ def test_nearfield_reference_tensor_and_units():
       row = int(np.argmin(np.abs(legacy['dist'] - (2.0 + gap))))
       separation = float(legacy['dist'][row])
       expected = legacy['vals'][row]
-      actual = np.asarray(nf_table.interpolate_scalars(separation, A, table))
+      actual = np.asarray(nf_table.interpolate_scalars(
+          separation, A, table, min_gap=0.0))
       scaled_error = np.max(
           np.abs(actual - expected) / np.maximum(np.abs(expected), 1.0))
       assert scaled_error < 5e-3, (gap, scaled_error)

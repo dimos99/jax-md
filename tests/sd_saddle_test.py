@@ -240,9 +240,9 @@ def test_default_preconditioner_is_cheb():
 
 
 # ---------------------------------------------------------------------------
-# Regression: a pair on the lubrication clamp row.  Gaussian jitter with seed 3
-# leaves one overlapping pair (r = 1.982a), which takes the resistance of the
-# smallest tabulated gap.  A GMRES that solves its Hessenberg least squares
+# Regression: the stiffest pair the table allows.  Gaussian jitter with seed 3
+# leaves one overlapping pair (r = 1.982a), which with ``min_gap=0`` takes the
+# resistance of the smallest tabulated gap.  A GMRES that solves its Hessenberg least squares
 # through the normal equations returns NaN or stalls on this configuration.
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize('method', ['batched', 'incremental'])
@@ -253,7 +253,7 @@ def test_clamped_contact_pair_converges_or_reports(method):
   assert r_min < 2.0
   _init, solve = sad.build_saddle_solve(
       space_fns, 1.0, 1.0, xi=1.0, P=12, Mgrid=24, gmres_restart=60,
-      gmres_maxiter=3, gmres_solve_method=method)
+      gmres_maxiter=3, gmres_solve_method=method, min_gap=0.0)
   st = _init(pos)
   f = jax.random.normal(jax.random.PRNGKey(7), (8, 3))
   velocities = {}

@@ -66,25 +66,25 @@ def test_sparse_factor_matches_host_reference_and_jitted_saddle():
   assert bool(main['converged']) and bool(drift['converged'])
 
 
-def test_min_gap_regularization_threshold_and_derivative(monkeypatch):
+def test_min_gap_clamps_at_the_requested_gap():
   from jax_md.hydro import sd_nearfield_table as table
-  data = table.load_resistance_table()
-  monkeypatch.setenv('JAX_MD_SD_MIN_GAP', '0.001')
-  index = table._resolve_regularization_index(jnp.float64)
-  threshold = float(data.dist[index])
-  assert threshold - 2. >= 0.001
-  assert float(data.dist[index-1]) - 2. < 0.001
-  with monkeypatch.context() as unclamped:
-    unclamped.setattr(table, 'REGULARIZATION_INDEX', 0)
-    above = table.interpolate_scalars(jnp.asarray(threshold + 1e-4), 1.)
-  monkeypatch.setattr(table, 'REGULARIZATION_INDEX', index)
-  expected = data.vals[index]
-  radii = jnp.array([1.99, 2., 2.000001, 2.0009, 2.001, threshold])
-  actual = jax.jit(table.interpolate_scalars)(radii, 1.)
-  np.testing.assert_allclose(actual,jnp.broadcast_to(expected,actual.shape),rtol=1e-12)
-  np.testing.assert_allclose(table.interpolate_scalars(threshold+1e-4,1.),above,rtol=1e-12)
-  derivative = jax.jacfwd(lambda r: table.interpolate_scalars(r,1.))(2.0002)
-  np.testing.assert_array_equal(derivative,0.)
+  gap = 1e-3
+  assert table.DEFAULT_MIN_GAP == gap
+  unclamped = lambda r: table.interpolate_scalars(r, 1., min_gap=0.)
+  clamped = lambda r: table.interpolate_scalars(r, 1., min_gap=gap)
+  # Overlapping, touching and close pairs all take the value at the clamp gap.
+  radii = jnp.array([1.99, 2., 2.000001, 2.0009, 2. + gap])
+  actual = jax.jit(clamped)(radii)
+  np.testing.assert_allclose(
+      actual, jnp.broadcast_to(unclamped(2. + gap), actual.shape), rtol=1e-12)
+  np.testing.assert_array_equal(table.interpolate_scalars(2.0002, 1.), actual[0])
+  # Beyond the clamp nothing changes, and inside it the resistance is flat.
+  np.testing.assert_allclose(clamped(2.0011), unclamped(2.0011), rtol=1e-12)
+  assert unclamped(2.0002)[0] > 4. * actual[0, 0]
+  np.testing.assert_array_equal(jax.jacfwd(clamped)(2.0002), 0.)
+  for bad in (-1e-3, float('nan'), 2.):
+    with pytest.raises(ValueError, match='min_gap'):
+      table.resolve_min_gap(bad)
 
 
 def test_sparse_ic0_jitted_brownian_step():

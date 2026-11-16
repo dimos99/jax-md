@@ -160,7 +160,6 @@ def test_block_apply_inverts_its_model_matrix(name):
 # Chebyshev-Schur: second-kind recurrence and certified spectral bounds
 # ---------------------------------------------------------------------------
 from jax_md.hydro import sd_nearfield as nf
-from jax_md.hydro import sd_nearfield_table as nf_table
 
 # Near-contact orientation whose dominant Jacobi-scaled Schur mode a 12-step
 # power iteration from a fixed start vector misses: lambda_max is 3.956, and
@@ -211,12 +210,6 @@ def test_second_kind_polynomial_is_safe_and_clusters_the_bulk(kappa):
   assert np.abs(second[bulk]).max() < .09
   if kappa >= 2e4:
     assert np.abs(_chebyshev_ratio(inside, lo, hi, m, 1)[bulk]).max() > .9
-
-
-def _clamp(monkeypatch, gap):
-  monkeypatch.setenv('JAX_MD_SD_MIN_GAP', str(gap))
-  monkeypatch.setattr(nf_table, 'REGULARIZATION_INDEX',
-                      nf_table._resolve_regularization_index(np.float64))
 
 
 def _pair(direction, center, gap):
@@ -278,8 +271,7 @@ def _dense_bounds(S):
 
 
 @pytest.mark.parametrize('name', sorted(_CONFIGS))
-def test_prepared_bounds_match_dense_gershgorin(monkeypatch, name):
-  _clamp(monkeypatch, 1e-3)
+def test_prepared_bounds_match_dense_gershgorin(name):
   prepared, zeta, S = _prepared_and_dense(name)
   lam_max, row_sum, block_bound = _dense_bounds(S)
   scalar = float(nf.prepared_gershgorin_FU(prepared, zeta))
@@ -291,10 +283,9 @@ def test_prepared_bounds_match_dense_gershgorin(monkeypatch, name):
 
 
 @pytest.mark.parametrize('name', sorted(_CONFIGS))
-def test_gershgorin_margin_certifies_float32(monkeypatch, name):
+def test_gershgorin_margin_certifies_float32(name):
   # Bound computed in float32 must enclose the exact (float64) spectrum and
   # row sums of the float32-stored matrix; without the margin it need not.
-  _clamp(monkeypatch, 1e-3)
   prepared, zeta, _ = _prepared_and_dense(name)
   prepared32 = prepared._replace(
       self_blocks=prepared.self_blocks.astype(jnp.float32),
@@ -312,8 +303,7 @@ def test_gershgorin_margin_certifies_float32(monkeypatch, name):
   assert lam_max <= row_sum <= float(scalar32) <= row_sum * (1 + 1e-4)
 
 
-def test_cheb_certified_bound_on_near_contact_pair(monkeypatch):
-  _clamp(monkeypatch, 1e-3)
+def test_cheb_certified_bound_on_near_contact_pair():
   prepared, zeta, S = _prepared_and_dense('pair1')
   lam_max = _dense_bounds(S)[0]
   diag_S = jnp.asarray(np.diag(S).reshape(2, 6))
@@ -393,7 +383,7 @@ def test_cheb_near_contact_pairs_converge_in_float32():
   # Library dtype is fixed at import, so float32 needs a fresh interpreter.
   import os, subprocess, sys
   env = {k: v for k, v in os.environ.items() if k != 'JAX_ENABLE_X64'}
-  env.update(JAX_ENABLE_X64='0', JAX_MD_SD_MIN_GAP='0.001')
+  env.update(JAX_ENABLE_X64='0')
   result = subprocess.run([sys.executable, '-c', _FLOAT32_SCRIPT], env=env,
                           capture_output=True, text=True, timeout=600)
   assert result.returncode == 0 and 'OK' in result.stdout, result.stderr[-2000:]

@@ -22,7 +22,7 @@ def _min_image_cart(cart, box):
   return d @ box.T                              # cartesian (N,N,3)
 
 
-def assemble_stilde(cart, box, a, eta, r_p, zeta):
+def assemble_stilde(cart, box, a, eta, r_p, zeta, *, min_gap=None):
   """Truncated approximate Schur ``S~ = Z + R~^nf_FU`` as a scipy CSR.
 
   ``R~^nf_FU`` is the 6N x 6N near-field FU resistance restricted to pairs within
@@ -47,7 +47,8 @@ def assemble_stilde(cart, box, a, eta, r_p, zeta):
     rij = disp[i, js]                           # (k,3) i->j
     r = np.sqrt(r2[i, js])
     rhat = rij / r[:, None]
-    scal = np.asarray(nf_table.interpolate_scalars(jnp.asarray(r), a))
+    scal = np.asarray(nf_table.interpolate_scalars(
+        jnp.asarray(r), a, min_gap=min_gap))
     R_self, R_cross = _build_pair_operators(
         jnp.asarray(rhat), jnp.asarray(scal), a, eta)
     R_self = np.asarray(R_self)[:, :6, :6]
@@ -72,7 +73,7 @@ def assemble_stilde(cart, box, a, eta, r_p, zeta):
   return 0.5 * (S + S.T)                        # symmetrize tiny asymmetries
 
 
-def nearfield_FU_diagonal(cart, box, a, eta, r_lub):
+def nearfield_FU_diagonal(cart, box, a, eta, r_lub, *, min_gap=None):
   """Per-DOF diagonal of the *full* ``R^nf_FU`` and the neighborless mask.
 
   Returns ``(diag6 (N,6), has_neighbor (N,) bool)``: the six diagonal entries
@@ -104,7 +105,8 @@ def nearfield_FU_diagonal(cart, box, a, eta, r_lub):
     rij = disp[i, js]                            # (k,3) i->j
     r = np.sqrt(r2[i, js])
     rhat = rij / r[:, None]
-    scal = np.asarray(nf_table.interpolate_scalars(jnp.asarray(r), a))
+    scal = np.asarray(nf_table.interpolate_scalars(
+        jnp.asarray(r), a, min_gap=min_gap))
     R_self, _ = _build_pair_operators(
         jnp.asarray(rhat), jnp.asarray(scal), a, eta)
     self_block = np.asarray(R_self)[:, :6, :6].sum(axis=0)   # (6,6)
@@ -207,9 +209,9 @@ class Ic0Preconditioner:
     return out
 
 
-def build_ic0_from_state(state, a, eta, *, r_p, zeta):
+def build_ic0_from_state(state, a, eta, *, r_p, zeta, min_gap=None):
   """Convenience: build :class:`Ic0Preconditioner` for a ``SaddleState``."""
   box = np.asarray(state.rpy.real.box_matrix, dtype=np.float64)
   cart = np.asarray(state.positions, dtype=np.float64) @ box.T
-  stilde = assemble_stilde(cart, box, a, eta, r_p, zeta)
+  stilde = assemble_stilde(cart, box, a, eta, r_p, zeta, min_gap=min_gap)
   return Ic0Preconditioner(stilde, zeta)

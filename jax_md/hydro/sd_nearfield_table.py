@@ -19,34 +19,30 @@ Column order (see :data:`COLUMN_NAMES`)::
 Interpolation contract (must match FSD bit-for-bit; the transcription test
 cannot catch an error here, so it is pinned to the source):
 
-  * ``s = r / a`` and ``xi = s - 2``.
+  * ``xi = max(r / a - 2, min_gap)`` and ``s = 2 + xi``: a pair closer than
+    the clamp is evaluated at the clamp gap.
   * Lower row index in log-space, floored using the table's ``xi_min`` and
     ``dr`` metadata:
     ``ind = floor(log10(xi / xi_min) / dr)``  (C++ truncates the float cast;
     ``floor`` matches for the positive argument), then clipped to
-    ``[REGULARIZATION_INDEX, N_DIST - 2]`` so ``ind`` and ``ind + 1`` are
-    valid.
+    ``[0, N_DIST - 2]`` so ``ind`` and ``ind + 1`` are valid.
   * Lerp weight in *raw distance* using the stored tabulated distances:
     ``fac = (s - dist[ind]) / (dist[ind + 1] - dist[ind])``, clipped to [0, 1].
   * Result: ``vals[ind] + fac * (vals[ind + 1] - vals[ind])``.
 
-Unlike FSD's roughness-regularized production path, float64 uses the full
-committed table (``REGULARIZATION_INDEX = 0``). Float32 clamps at the first row
-whose gap is at least ``1e-5`` because smaller center-to-center increments are
-poorly resolved at ``s ~= 2``. Approaching ``s = 4``, the weight ``fac -> 1``
-lerps toward the all-zero final row.
-
-The environment variable ``JAX_MD_SD_MIN_GAP`` (a surface gap in units of
-``a``, e.g. ``1e-4``) raises the clamp row above the precision default: pairs
-closer than the selected row's gap take the resistance at that row. The
-requested gap is rounded up to an available row. This changes the physical
-resistance and its Brownian covariance together. It caps the near-contact
-stiffness (``XA11 ~ 1/(4 xi)``), which bounds the saddle conditioning -- and
-therefore GMRES iteration counts -- on contact-rich configurations. It never
-lowers the clamp below the float32 floor and must select a row that has a
-following row for interpolation; non-finite values and gaps beyond that range
-are rejected. Like the dtype, it is read once at import: set it before
-``jax_md.hydro`` is first imported.
+``min_gap`` (a surface gap in units of ``a``, default
+:data:`DEFAULT_MIN_GAP` ``= 1e-3``) is the lubrication clamp: pairs closer
+than it take the resistance evaluated at exactly that gap, so the resistance
+is constant below it. It is an argument of the builders
+(``build_nearfield_resistance``, ``build_saddle_solve``,
+``build_sd_brownian_step`` and the ``simulate.sd`` integrators), not global
+state. It changes the physical resistance and its Brownian covariance
+together. It caps the near-contact stiffness (``XA11 ~ 1/(4 xi)``), which
+bounds the saddle conditioning -- and therefore GMRES iteration counts -- on
+contact-rich configurations. ``min_gap=0`` uses the whole table in float64;
+in float32 the clamp is never below ``1e-5``, because smaller
+center-to-center increments are poorly resolved at ``s ~= 2``. Approaching
+``s = 4``, the weight ``fac -> 1`` lerps toward the all-zero final row.
 
 The clamp is not only a conditioning knob: it also sets a **ceiling on the
 Brownian RFD step** ``rfd_epsilon``. Flattening the resistance leaves a corner
@@ -67,10 +63,10 @@ Jeffrey-Onishi expressions cover gaps through ``0.01``, a slope-limited bridge
 joins Wilson's (2013) Lamb/reflection solution at ``0.02``, and the two-body FTS
 far-field resistance is subtracted throughout.
 
-The float64 clamp makes near-contact resistance up to ``1e4``x stiffer than the
-legacy table for overlapping / deeply contacting pairs (XA11 ~ 1/(4 xi)),
-which increases saddle GMRES iteration counts on contact-rich configurations.
-The float32 clamp avoids relying on table spacing below its useful precision.
+With ``min_gap=0`` in float64 the near-contact resistance is up to ``1e4``x
+stiffer than the legacy table for overlapping / deeply contacting pairs
+(XA11 ~ 1/(4 xi)), which increases saddle GMRES iteration counts on
+contact-rich configurations.
 """
 
 import os
@@ -93,47 +89,29 @@ R_LUB_OVER_A = 4.0        # lubrication cutoff in units of the radius a
 
 _TABLE_PATH = os.path.join(
     os.path.dirname(__file__), 'data', 'resistance_table.npz')
-_FLOAT32_REGULARIZATION_GAP = 1e-5
-_MIN_GAP_ENV = 'JAX_MD_SD_MIN_GAP'
+DEFAULT_MIN_GAP = 1e-3    # default lubrication clamp gap in units of a
+_FLOAT32_MIN_GAP = 1e-5   # smallest gap the table resolves in float32
 
 
-def _regularization_gap_for_dtype(dtype) -> float:
-  """Smallest surface gap the table resolves at the requested precision."""
-  if np.dtype(dtype) == np.dtype(np.float64):
-    return 0.0
-  return _FLOAT32_REGULARIZATION_GAP
+def resolve_min_gap(min_gap=None) -> float:
+  """Lubrication clamp gap (units of ``a``) used for a requested ``min_gap``.
 
-
-def _resolve_regularization_index(dtype) -> int:
-  """Clamp row from the precision floor and the optional env-var cap."""
-  gap = _regularization_gap_for_dtype(dtype)
-  env = os.environ.get(_MIN_GAP_ENV)
-  if env is not None:
-    try:
-      requested = float(env)
-    except ValueError as exc:
-      raise ValueError(
-          '%s=%r is not a valid surface gap.' % (_MIN_GAP_ENV, env)) from exc
-    if not np.isfinite(requested):
-      raise ValueError(
-          '%s=%r must be a finite surface gap.' % (_MIN_GAP_ENV, env))
-    if requested < 0.0:
-      raise ValueError(
-          '%s=%r must be a non-negative surface gap.' % (_MIN_GAP_ENV, env))
-    gap = max(gap, requested)
-  if gap == 0.0:
-    return 0
-  with np.load(_TABLE_PATH, allow_pickle=False) as npz:
-    gaps = np.asarray(npz['dist'], dtype=np.float64) - 2.0
-  index = int(np.searchsorted(gaps, gap, side='left'))
-  if index > len(gaps) - 2:
+  ``None`` selects :data:`DEFAULT_MIN_GAP`. In float32 the result is never
+  below ``1e-5``; in float64 ``0`` uses the whole table. Non-finite or
+  negative gaps, and gaps at or beyond the lubrication cutoff, are rejected.
+  """
+  gap = DEFAULT_MIN_GAP if min_gap is None else float(min_gap)
+  if not np.isfinite(gap) or gap < 0.0:
     raise ValueError(
-        '%s=%r exceeds the largest supported regularization gap %r.'
-        % (_MIN_GAP_ENV, env, gaps[-2]))
-  return index
-
-
-REGULARIZATION_INDEX = _resolve_regularization_index(REAL_DTYPE)
+        'min_gap must be a finite, non-negative surface gap in units of a, '
+        'got %r' % (min_gap,))
+  if gap >= R_LUB_OVER_A - 2.0:
+    raise ValueError(
+        'min_gap=%r reaches the lubrication cutoff (gap %r)'
+        % (min_gap, R_LUB_OVER_A - 2.0))
+  if np.dtype(REAL_DTYPE) == np.dtype(np.float32):
+    gap = max(gap, _FLOAT32_MIN_GAP)
+  return gap
 
 
 class ResistanceTable(NamedTuple):
@@ -169,19 +147,24 @@ def load_resistance_table() -> ResistanceTable:
   return _CACHE
 
 
-def interpolate_scalars(r: jnp.ndarray, a, table: ResistanceTable = None):
+def interpolate_scalars(r: jnp.ndarray, a, table: ResistanceTable = None, *,
+                        min_gap=None):
   """Interpolate the 22 near-field scalar functions at separation(s) ``r``.
 
   Args:
     r: center-to-center distance(s), arbitrary leading shape ``(...)``.
     a: sphere radius (scalar).
     table: optional preloaded :class:`ResistanceTable`; loaded if omitted.
+    min_gap: lubrication clamp gap in units of ``a`` (a Python float, default
+      :data:`DEFAULT_MIN_GAP`); see :func:`resolve_min_gap`. Separations
+      closer than it return the scalars at exactly that gap.
 
   Returns:
     Array of shape ``(..., 22)`` with the interpolated scalars (in FSD's
     dimensionless ``a = eta = 1`` convention; dimensional prefactors are applied
     later at tensor assembly).
   """
+  gap = resolve_min_gap(min_gap)
   if table is None:
     table = load_resistance_table()
   dist = table.dist
@@ -192,16 +175,16 @@ def interpolate_scalars(r: jnp.ndarray, a, table: ResistanceTable = None):
 
   r = jnp.asarray(r, dtype=REAL_DTYPE)
   a = jnp.asarray(a, dtype=REAL_DTYPE)
-  s = r / a
-  xi = s - jnp.asarray(2.0, dtype=REAL_DTYPE)
+  two = jnp.asarray(2.0, dtype=REAL_DTYPE)
+  xi = jnp.maximum(r / a - two, jnp.asarray(gap, dtype=REAL_DTYPE))
+  s = two + xi
 
   # Lower row index in log-space, floored (matches the C++ int cast for xi > 0).
-  # Guard the log against non-positive gaps (overlaps): they clip to the
-  # regularization row anyway.
+  # Guard the log against a zero gap (``min_gap=0`` with touching or
+  # overlapping spheres): it clips to the first row.
   xi_safe = jnp.maximum(xi, xi_min)
   ind_f = jnp.floor(jnp.log10(xi_safe / xi_min) / dr)
-  ind = jnp.clip(
-      ind_f.astype(jnp.int32), REGULARIZATION_INDEX, n_dist - 2)
+  ind = jnp.clip(ind_f.astype(jnp.int32), 0, n_dist - 2)
 
   d_lo = dist[ind]
   d_hi = dist[ind + 1]
