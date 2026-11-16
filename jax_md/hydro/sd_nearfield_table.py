@@ -38,14 +38,15 @@ lerps toward the all-zero final row.
 
 The environment variable ``JAX_MD_SD_MIN_GAP`` (a surface gap in units of
 ``a``, e.g. ``1e-4``) raises the clamp row above the precision default: pairs
-closer than that gap take the resistance at the clamp row, exactly like FSD's
-roughness regularization. It caps the near-contact stiffness (``XA11 ~
-1/(4 xi)``), which bounds the saddle conditioning -- and therefore GMRES
-iteration counts -- on contact-rich configurations. It never lowers the clamp
-below the float32 floor and must select a row that has a following row for
-interpolation; non-finite values and gaps beyond that range are rejected. Like
-the dtype, it is read once at import: set it before ``jax_md.hydro`` is first
-imported.
+closer than the selected row's gap take the resistance at that row. The
+requested gap is rounded up to an available row. This changes the physical
+resistance and its Brownian covariance together. It caps the near-contact
+stiffness (``XA11 ~ 1/(4 xi)``), which bounds the saddle conditioning -- and
+therefore GMRES iteration counts -- on contact-rich configurations. It never
+lowers the clamp below the float32 floor and must select a row that has a
+following row for interpolation; non-finite values and gaps beyond that range
+are rejected. Like the dtype, it is read once at import: set it before
+``jax_md.hydro`` is first imported.
 
 The clamp is not only a conditioning knob: it also sets a **ceiling on the
 Brownian RFD step** ``rfd_epsilon``. Flattening the resistance leaves a corner

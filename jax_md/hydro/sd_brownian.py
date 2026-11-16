@@ -29,7 +29,10 @@ Chebyshev-Schur preconditioner (the ``build_saddle_solve`` default) and the
 Brownian square roots use on-device
 samplers (real-space Lanczos + analytic wave-space + analytic near-field
 pair sampling), so there is no host IC(0) factor and no ``jax.pure_callback``
-anywhere in the timestep.
+anywhere in the default timestep. The optional ``'ic0_sparse'`` saddle
+preconditioner instead performs one host factorization callback per step,
+shared by the main and implicit drift solves; its triangular applications
+remain on device. It supports JIT but is not an entirely device-resident step.
 
 Legacy Lanczos preconditioner (explicit diagnostic option)
 ----------------------------------------------------------------
@@ -449,8 +452,8 @@ def implicit_drift(solve_fn, state, positions, key, *, kT,
 
   Unlike the RFD fallback -- whose displaced solves are truncated by design and
   therefore report nothing -- these two solves run at the full solver budget, so
-  a failure is a real one.  ``return_residual=True`` measures the true relative
-  residual of both (one extra saddle matvec each) and warns on non-convergence;
+  a failure is a real one.  ``return_residual=True`` reports the true relative
+  residual of both and warns on non-convergence;
   ``return_info=True`` appends the tangent info dict to the return tuple so the
   caller can record it.
   """
@@ -504,29 +507,13 @@ def rfd_drift(solve_fn, state, positions, key, *, eps, kT, shift_fn,
   default ``atol``.  Used only by the validation negative control -- loosening it
   deliberately reintroduces the warm-start asymmetry that check 4 must catch.
 
-  ``gmres_solve_method`` **must stay ``'batched'`` here**, and the reason is the
-  same matched-tolerance discipline.  jax's ``'incremental'`` GMRES exits a
-  restart as soon as its *preconditioned residual estimate* meets ``ptol``,
-  which the cold and the warm solve reach at different true residuals; that
-  asymmetry is then amplified by ``1/eps``.  ``'batched'`` cannot exit early, so
-  both displaced solves run the identical iteration count and land symmetrically
-  far below ``atol``.  Measured on a disordered N=108 phi=0.50 config (min gap
-  0.073a), sweeping ``eps`` at the production budget (restart=50, maxiter=2):
-
-    f64, atol=1e-8   -- ``'batched'`` returns 0.24768 flat for eps 1e-5..1e-8;
-      ``'incremental'`` drifts 0.24768 -> 0.24774 -> 0.24827 -> 0.25350, i.e.
-      the two disagree by 3.9e-5 at eps=1e-5 growing to 3.6e-2 at eps=1e-8.
-      At the default eps it is already 180x less accurate against a tight
-      reference (3.50e-6 vs 1.93e-8 relative) for 35% fewer matvecs.
-    f32, atol=1e-4   -- at eps<=1e-7 the displacement is below f32 resolution
-      and ``'batched'`` correctly returns exactly 0; ``'incremental'`` returns
-      8.4 and 74 against a true scale of 0.19.
-
-  Matching on delivered accuracy instead (``'incremental'`` at atol=1e-10 vs
-  ``'batched'`` at atol=1e-8, both ~2e-8 relative error) leaves only a 17%
-  matvec saving in f64 -- and none of it survives f32 or small eps.  The knob
-  exists so this can be re-measured on other hardware, not because
-  ``'incremental'`` is the safer choice for a warm-started solve.
+  ``gmres_solve_method`` **should stay ``'batched'`` here**, for the same
+  matched-tolerance reason.  ``'incremental'`` leaves a restart cycle as soon
+  as its residual estimate meets the target, which the cold and the warm solve
+  reach at different true residuals; ``1/eps`` then amplifies the asymmetry.
+  ``'batched'`` completes the cycle, so both displaced solves land far below
+  ``atol`` and their difference is correspondingly smaller.  The error of the
+  drift still grows as ``1/eps`` with either rule.
 
   Returns ``U_drift (N, 6)``, or ``(U_drift, S5_drift (N, 5))`` when
   ``return_stresslet=True``. ``return_info=True`` appends true-residual
@@ -723,12 +710,11 @@ def build_sd_brownian_step(
       while the main solve's budget reaches 1e-6 at twice the cost -- far
       tighter than this single-sample estimator can use. These bounded solves
       now report true residuals and participate in the failure policy.
-    rfd_gmres_solve_method: jax GMRES implementation for the two displaced
-      solves.  Leave at ``'batched'``: ``'incremental'`` exits a restart on a
-      residual *estimate*, which the cold and warm solve hit at different true
-      residuals, and ``1/eps`` amplifies the asymmetry -- it is measurably less
-      accurate in f64 and returns garbage in f32 at small ``eps``.  See
-      :func:`rfd_drift` for the numbers.
+    rfd_gmres_solve_method: restart-cycle stopping rule for the two displaced
+      solves (``build_saddle_solve``'s ``gmres_solve_method``).  Leave at
+      ``'batched'``: ``'incremental'`` exits a restart on a residual
+      *estimate*, which the cold and warm solve hit at different true
+      residuals, and ``1/eps`` amplifies the asymmetry.  See :func:`rfd_drift`.
     **rpy_kwargs: forwarded to ``build_saddle_solve`` / ``build_rpy_mobility``.
 
   Returns:
@@ -777,7 +763,7 @@ def build_sd_brownian_step(
     raise ValueError(
         "build_sd_brownian_step is jitted end-to-end; the host 'ic0' "
         "preconditioner needs a pure_callback and cannot run under jit. Use "
-        "'cheb' (default), 'diag', or 'jacobi'.")
+        "'cheb' (default), 'cg', 'ic0_sparse', 'diag', or 'jacobi'.")
 
   if drift_method not in ('implicit', 'rfd', 'none'):
     raise ValueError(
@@ -904,6 +890,9 @@ def build_sd_brownian_step(
     # positions and correctly re-prepare internally (which is what lets the
     # drift stresslet estimator see the near-field resistance gradients).
     prepared_nf = solve_fn.nf_apply.prepare(state.nf, q)
+    if solve_fn.default_preconditioner in ('ic0_sparse', 'cg'):
+      prepared_nf = solve_fn.prepare_preconditioner(
+          state, q, prepared_nf, current_box=current_box)
 
     # Clean key tree: the three random inputs must be independent (FD theorem,
     # positive split).  far_field_slip splits k_slip -> (real, wave) internally.
@@ -912,7 +901,7 @@ def build_sd_brownian_step(
     # (1) far-field slip; (2) near-field Brownian force.  Both samplers are
     # fully on-device (real-space Lanczos + analytic wave-space square root;
     # analytic near-field pair factors by default) -- no host IC(0), no
-    # pure_callback -- so the whole step compiles to one XLA program.
+    # pure_callback in the samplers (optional saddle IC(0) setup is above).
     slip_sampler = make_far_field_slip_sampler(
         solve_fn, state, q, kT, dt, mr_iters=mr_iters,
         lanczos_tol=lanczos_tol, precond=slip_precond, wave_sqrt=wave_sqrt,

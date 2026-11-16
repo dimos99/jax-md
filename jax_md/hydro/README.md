@@ -31,6 +31,8 @@ walkthrough of the method, the code map, the sign conventions, and the tuning
 knobs, written for someone who does not already know Stokesian Dynamics. For a
 beginner-oriented derivation and error analysis of the default thermal-drift
 method, see **[`IMPLICIT_THERMAL_DRIFT.md`](IMPLICIT_THERMAL_DRIFT.md)**.
+For current solver choices, their shared interface, and convergence reporting,
+see **[`PRECONDITIONERS.md`](PRECONDITIONERS.md)**.
 
 ## Modules
 
@@ -68,6 +70,13 @@ listed so you know where to look when modifying.
 | `sd_nearfield_table.py` | Loads/interpolates the 22 tabulated lubrication scalars |
 | `sd_nearfield.py` | Matrix-free near-field resistance `R^nf` |
 | `sd_saddle.py` | Deterministic saddle-point solve `R_FU = Bᵀ M⁻¹ B + R^nf_FU` |
+| `sd_preconditioners.py` | Shared preconditioner factory and solver capabilities; see [PRECONDITIONERS.md](PRECONDITIONERS.md) |
+| `sd_preconditioners_host.py` | Host reference resistance assembly, RCM ordering, and IC(0) factorization |
+| `sd_ic0.py` | Hybrid sparse IC(0): host setup and device triangular solves |
+| `sd_inner_cg.py` | Residual-checked inner CG for the adaptive `cg` preconditioner |
+| `sd_fgmres.py` | Flexible right-preconditioned GMRES with iteration/failure counters |
+| `sd_krylov.py` | Saddle solve entry point: FGMRES with implicit derivatives |
+| `sd_solver_diagnostics.py` | Shared residual-based convergence/status contract |
 | `sd_brownian.py` | Brownian SD step: split noise + implicit tangent drift (RFD fallback) |
 
 ### Key functions in the RPY modules
@@ -490,9 +499,16 @@ Full Stokesian Dynamics:
   integrators, near-field fast paths and solver reporting. Analytic pair and
   many-body covariance checks cover the production near-field Brownian sampler
   in both precisions; it no longer uses a truncated Lanczos square root.
-- `tests/gel_oscillatory_quench_example_test.py` and
-  `tests/stress_average_example_test.py` — pure example/I/O helper tests, kept
-  separate from the SD algorithm suite.
+- `tests/sd_saddle_test.py`, `tests/sd_nearfield_test.py`,
+  `tests/sd_brownian_test.py`, `tests/sd_shear_test.py`,
+  `tests/sd_pair_sampling_test.py`, `tests/sd_failure_policy_test.py` —
+  per-module checks, including the regression for a pair on the lubrication
+  clamp row.
+- `tests/sd_krylov_test.py`, `tests/sd_solver_diagnostics_test.py`,
+  `tests/sd_preconditioners_test.py`, `tests/sd_ic0_test.py`,
+  `tests/sd_solver_defaults_test.py` — outer solver, convergence verdicts and
+  implicit derivatives; preconditioner factory, Chebyshev recurrence and
+  certified bounds; sparse IC(0); default-solver convergence near contact.
 
 Shared diagnostics live in `tests/rpy_test_utils.py`. Slow physical-validation
 tests are marked `@pytest.mark.slow`; run them with, e.g.:
@@ -508,6 +524,6 @@ pytest tests/rpy_test.py -m "slow" -v
 > tolerance failures. Each group passes on its own:
 >
 > ```bash
-> pytest tests/sd_test.py
+> pytest tests/sd_test.py tests/sd_*_test.py
 > JAX_ENABLE_X64=1 pytest tests/rpy_test.py tests/rpy_constrained_test.py
 > ```

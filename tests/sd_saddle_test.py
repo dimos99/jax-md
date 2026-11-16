@@ -202,20 +202,32 @@ def test_ic0_preconditioner_inverts_stilde():
 # the near-neighbor lubrication coupling, so it converges in the dense regime SD
 # targets where 'diag' stalls.
 # ---------------------------------------------------------------------------
-def test_default_preconditioner_is_cheb():
-  a, eta, xi = 1.0, 1.0, 1.0
+def _lattice_2x2x2(jitter):
+  """Eight spheres at phi = 0.3 on a jittered 2x2x2 lattice (spacing 2.41a)."""
   N = 8
-  L = (N * (4.0 / 3.0 * math.pi * a**3) / 0.3) ** (1.0 / 3.0)
-  rng = np.random.default_rng(3)
+  L = (N * (4.0 / 3.0 * math.pi) / 0.3) ** (1.0 / 3.0)
   xs = (np.arange(2) + 0.5) / 2
   g = np.stack(np.meshgrid(xs, xs, xs, indexing='ij'), -1).reshape(-1, 3)
-  pos = jnp.asarray((g + 0.03 * rng.standard_normal(g.shape)) % 1.0)
+  pos = (g + jitter(g.shape, L)) % 1.0
+  cart = pos * L
+  d = cart[:, None] - cart[None]
+  d -= L * np.round(d / L)
+  r = np.sqrt((d ** 2).sum(-1)) + 1e9 * np.eye(N)
   space_fns = space.periodic_general(jnp.eye(3) * L, fractional_coordinates=True)
+  return jnp.asarray(pos), space_fns, r.min()
+
+
+def test_default_preconditioner_is_cheb():
+  # Bounded jitter (+-0.15a per coordinate): near neighbours, no overlap.
+  rng = np.random.default_rng(3)
+  pos, space_fns, r_min = _lattice_2x2x2(
+      lambda shape, L: rng.uniform(-0.15, 0.15, shape) / L)
+  assert 2.0 < r_min < 2.3
   _init, solve = sad.build_saddle_solve(
-      space_fns, a, eta, xi=xi, P=12, Mgrid=24,
+      space_fns, 1.0, 1.0, xi=1.0, P=12, Mgrid=24,
       gmres_restart=40, gmres_maxiter=2)
   st = _init(pos)
-  f = jax.random.normal(jax.random.PRNGKey(7), (N, 3))
+  f = jax.random.normal(jax.random.PRNGKey(7), (8, 3))
   U_d, _, _, _, info_d = solve(st, pos, force=f)                      # default
   U_cheb, *_ = solve(st, pos, force=f, preconditioner='cheb')
   U_ic, *_ = solve(st, pos, force=f, preconditioner='ic0')
@@ -224,20 +236,80 @@ def test_default_preconditioner_is_cheb():
   # Same physical solution as the gold-standard host IC(0) factor.
   assert _rel_err(U_d, U_ic) < 1e-3
   # Default solve self-converges below the production tolerance, no host bounce.
-  assert info_d['rel_residual'] < 1e-3
+  assert bool(info_d['converged']) and info_d['rel_residual'] < 1e-3
+
+
+# ---------------------------------------------------------------------------
+# Regression: a pair on the lubrication clamp row.  Gaussian jitter with seed 3
+# leaves one overlapping pair (r = 1.982a), which takes the resistance of the
+# smallest tabulated gap.  A GMRES that solves its Hessenberg least squares
+# through the normal equations returns NaN or stalls on this configuration.
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize('method', ['batched', 'incremental'])
+def test_clamped_contact_pair_converges_or_reports(method):
+  rng = np.random.default_rng(3)
+  pos, space_fns, r_min = _lattice_2x2x2(
+      lambda shape, L: 0.03 * rng.standard_normal(shape))
+  assert r_min < 2.0
+  _init, solve = sad.build_saddle_solve(
+      space_fns, 1.0, 1.0, xi=1.0, P=12, Mgrid=24, gmres_restart=60,
+      gmres_maxiter=3, gmres_solve_method=method)
+  st = _init(pos)
+  f = jax.random.normal(jax.random.PRNGKey(7), (8, 3))
+  velocities = {}
+  for pc in ('jacobi', 'ic0_sparse'):
+    U, _, _, _, info = solve(st, pos, force=f, preconditioner=pc, tol=1e-8)
+    assert bool(info['converged']) and info['rel_residual'] <= 1e-8
+    assert int(info['krylov_status']) == 0
+    velocities[pc] = U
+  assert _rel_err(velocities['jacobi'], velocities['ic0_sparse']) < 1e-5
+  # 'diag' cannot resolve the stiff relative mode within this budget; the
+  # failure must be finite and reported, never accepted.
+  U, _, _, _, info = solve(st, pos, force=f, preconditioner='diag', tol=1e-8)
+  assert not bool(info['converged']) and int(info['krylov_status']) == 1
+  assert bool(jnp.all(jnp.isfinite(U))) and np.isfinite(info['rel_residual'])
+  assert int(info['krylov_cycles']) == 3
+
+
+def test_reported_residual_is_the_true_residual():
+  # Restarting from a converged solution makes the solver evaluate b - A x0
+  # afresh: it must take no step and report the same residual.
+  rng = np.random.default_rng(3)
+  pos, space_fns, _ = _lattice_2x2x2(
+      lambda shape, L: rng.uniform(-0.15, 0.15, shape) / L)
+  _init, solve = sad.build_saddle_solve(
+      space_fns, 1.0, 1.0, xi=1.0, P=12, Mgrid=24,
+      gmres_solve_method='incremental')
+  st = _init(pos)
+  f = jax.random.normal(jax.random.PRNGKey(7), (8, 3))
+  U, Om, _, q11, info = solve(st, pos, force=f, tol=1e-6)
+  assert bool(info['converged']) and 1e-9 < info['rel_residual'] <= 1e-6
+  assert int(info['gmres_info']) == int(info['krylov_status']) == 0
+  x0 = (q11, jnp.concatenate([U, Om], axis=-1))
+  U2, _, _, _, info2 = solve(st, pos, force=f, tol=1e-6, x0=x0)
+  assert int(info2['krylov_outer_iterations']) == 0
+  np.testing.assert_allclose(info2['rel_residual'], info['rel_residual'],
+                             rtol=1e-6)
+  np.testing.assert_array_equal(np.asarray(U2), np.asarray(U))
 
 
 # ---------------------------------------------------------------------------
 # Check 3 -- preconditioner convergence (Fiore & Swan Fig. 1), eager harness
 # ---------------------------------------------------------------------------
 def _perturbed_lattice(n, phi, a=1.0, seed=0):
-  import numpy as _np
+  """Simple-cubic lattice with bounded jitter: close pairs, none overlapping.
+
+  At ``phi = 0.3`` the spacing is 2.41a, so +-0.19a per coordinate keeps every
+  centre distance above 2.03a while bringing some pairs inside ``r_p = 2.1a``.
+  Unbounded (Gaussian) jitter leaves overlapping pairs on the lubrication
+  clamp row, where IC(0) needs diagonal relaxation and 'cheb' is weak.
+  """
   N = n**3
   L = (N * (4.0 / 3.0 * math.pi * a**3) / phi) ** (1.0 / 3.0)
-  xs = (_np.arange(n) + 0.5) / n
-  g = _np.stack(_np.meshgrid(xs, xs, xs, indexing='ij'), -1).reshape(-1, 3)
-  rng = _np.random.default_rng(seed)
-  g = (g + 0.02 * rng.standard_normal(g.shape)) % 1.0
+  xs = (np.arange(n) + 0.5) / n
+  g = np.stack(np.meshgrid(xs, xs, xs, indexing='ij'), -1).reshape(-1, 3)
+  rng = np.random.default_rng(seed)
+  g = (g + rng.uniform(-0.19 * a, 0.19 * a, g.shape) / L) % 1.0
   return jnp.asarray(g), L
 
 

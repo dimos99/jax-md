@@ -64,10 +64,8 @@ Module layout (top to bottom):
 * **Saddle system** -- ``_saddle_operator`` (the matrix ``A``),
   ``_saddle_rhs`` (``b1``/``b2``), ``_ambient_addback`` (``U_inf``/
   ``Omega_inf`` convenience outputs).
-* **Preconditioners** -- one block-LDL apply ``_block_ldl_pinv`` parameterized
-  by a signed Schur solve: jacobi (``-t2/zeta``), diagonal, Chebyshev
-  (``_cheb_bounds`` + ``_make_cheb_schur_solve``) or host IC(0)
-  (``_make_ic0_schur_solve``).
+* **Preconditioners** -- delegated to ``sd_preconditioners.build``; this module
+  supplies the physical projectors, near-field callbacks, and prepared factors.
 * **``build_saddle_solve``** -- binds the above to a concrete space/parameter
   set and returns ``(init_fn, solve_fn)``; nests only what must close over the
   builder state: ``init_fn``/``refresh_state``, the jitted ``_body_impl`` /
@@ -75,22 +73,24 @@ Module layout (top to bottom):
   ``solve_fn``, its attached ``mobility_tangent`` implicit derivative, and the
   eager ``count_iterations`` validation harness (scipy GMRES over the SAME
   operator/RHS helpers).
-* **Host IC(0) machinery** -- ``assemble_stilde`` / ``_ic0`` /
-  ``Ic0Preconditioner`` / ``build_ic0_from_state`` (validation-oriented;
-  everything else runs on device).
+* **Host IC(0) machinery** -- implemented in ``sd_preconditioners_host`` and
+  re-exported here for compatibility with existing diagnostics.
 """
 
 import functools
 import math
-from typing import Optional
+from typing import Callable, NamedTuple, Optional
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-import scipy.sparse as sp
-from scipy.sparse.csgraph import reverse_cuthill_mckee
-from scipy.sparse.linalg import spsolve_triangular
-from jax.scipy.sparse import linalg as sparse_linalg
+from jax_md.hydro import sd_krylov, sd_preconditioners
+from jax_md.hydro import sd_solver_diagnostics
+# Host IC(0) helpers, re-exported for existing imports.
+from jax_md.hydro.sd_preconditioners_host import (  # noqa: F401
+    Ic0Preconditioner, assemble_stilde, build_ic0_from_state,
+    nearfield_FU_diagonal, _ic0,
+)
 
 from jax_md import dataclasses
 from jax_md import partition
@@ -120,10 +120,10 @@ from jax_md.hydro.rpy_moments import (
 )
 from jax_md.hydro import sd_nearfield_table as nf_table
 from jax_md.hydro.sd_nearfield import (
+    apply_close_pair_blocks_FU,
     build_nearfield_resistance,
     NearFieldState,
     PreparedNearField,
-    _build_pair_operators,
 )
 
 
@@ -309,7 +309,7 @@ def _make_rnf(nf_apply, nf_state: NearFieldState, positions: jnp.ndarray,
   (``nf_apply.prepare``: geometry + table interpolation + 11x11 assembly at
   the fixed ``positions``), so every subsequent matvec -- the GMRES operator,
   the Chebyshev-Schur inner loop (``cheb_degree`` applies per iteration), the
-  power-iteration bounds, the RHS and the output stresslet -- reduces to
+  RHS and the output stresslet -- reduces to
   gather -> batched block multiply -> segment_sum.  This is the FSD
   amortize-per-step pattern; equivalence to the matrix-free reference apply
   is pinned by ``test_prepared_blocks_match_core``.
@@ -318,9 +318,11 @@ def _make_rnf(nf_apply, nf_state: NearFieldState, positions: jnp.ndarray,
   ``nf_apply.prepare(nf_state, positions)`` so a caller holding several
   consumers at one fixed configuration (the Brownian step) prepares once.
 
-  Returns ``(rnf_FU, rnf_FE, rnf_SU, rnf_SE, diag_FU)`` where ``diag_FU()``
-  reads the FU diagonal off the same prepared blocks (no extra geometry
-  pass).
+  Returns ``(rnf_FU, rnf_FE, rnf_SU, rnf_SE, diag_FU, cheb_upper)`` where
+  ``diag_FU()`` reads the FU diagonal off the same prepared blocks (no extra
+  geometry pass) and ``cheb_upper(zeta, block)`` is the certified Gershgorin
+  bound on the Jacobi-scaled ``diag(zeta) + R^nf_FU`` -- computed from the very
+  blocks ``rnf_FU`` applies, so bound and operator cannot diverge.
   """
   if zero_nf:
     n = positions.shape[0]
@@ -340,7 +342,10 @@ def _make_rnf(nf_apply, nf_state: NearFieldState, positions: jnp.ndarray,
     def diag_FU():
       return jnp.zeros((n, 6), dtype=REAL_DTYPE)
 
-    return rnf_FU, rnf_FE, rnf_SU, rnf_SE, diag_FU
+    def cheb_upper(zeta, block=False):
+      return jnp.asarray(1.0, dtype=REAL_DTYPE)     # H = I exactly
+
+    return rnf_FU, rnf_FE, rnf_SU, rnf_SE, diag_FU, cheb_upper
 
   if prepared is None:
     prepared = nf_apply.prepare(nf_state, positions)
@@ -364,7 +369,10 @@ def _make_rnf(nf_apply, nf_state: NearFieldState, positions: jnp.ndarray,
   def diag_FU():
     return nf_apply.prepared_diag_FU(prepared)
 
-  return rnf_FU, rnf_FE, rnf_SU, rnf_SE, diag_FU
+  def cheb_upper(zeta, block=False):
+    return nf_apply.prepared_cheb_upper_FU(prepared, zeta, block=block)
+
+  return rnf_FU, rnf_FE, rnf_SU, rnf_SE, diag_FU, cheb_upper
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +421,15 @@ def _saddle_rhs(fp6, e5, rnf_FE, slip_top=None, extra=None):
   return b1, b2
 
 
+def _legacy_gmres_info(status):
+  """``info['gmres_info']``: 0 unless the residual is nonfinite (then -1).
+
+  For callers that treat a nonzero value as a failed (NaN) solve. It is not a
+  convergence flag; that is ``krylov_status`` / ``converged``.
+  """
+  return jnp.where(status < 0, -1, 0)
+
+
 def _warn_nonconvergence(converged, rel_residual, tol, atol):
   """Print a GMRES non-convergence warning, as the original FSD code does.
 
@@ -425,10 +442,11 @@ def _warn_nonconvergence(converged, rel_residual, tol, atol):
   def _emit(r):
     jax.debug.print(
         '  SD saddle GMRES failed to converge: true relative residual = {r} '
-        '(requested tol={t}, atol={a}).  jax GMRES stops on the '
-        'PRECONDITIONED residual, so this can trip well inside the iteration '
-        'budget; on contact-rich configurations the usual cause is saddle '
-        'conditioning rather than the budget (see JAX_MD_SD_MIN_GAP).',
+        '(requested tol={t}, atol={a}). Either the residual-controlled '
+        'solve did not meet its target, or an inner preconditioner solve '
+        'broke down (krylov_inner_failures > 0). Check conditioning, Krylov '
+        'restart/budget, and non-finite inputs; do not accept this result '
+        'as converged.',
         r=r, t=tol, a=atol)
     return None
   jax.lax.cond(converged, lambda _r: None, _emit, rel_residual)
@@ -471,112 +489,15 @@ def _ambient_addback(L_inf_mat, positions_frac, box):
 # ---------------------------------------------------------------------------
 # Saddle preconditioners (block-LDL applies differing only in the Schur solve)
 # ---------------------------------------------------------------------------
-def _block_ldl_pinv(zeta, schur_solve):
-  """Block-LDL preconditioner apply for the saddle matrix, given a Schur solve.
-
-  Exact block-LDL inverse of A = [[M, B], [Bᵀ, -R^nf_FU]] with M^-1 ~ zeta I
-  and (negative) Schur S = -(R^nf_FU + Bᵀ M^-1 B) ~ -S~:
-    t2 = y2 - Bᵀ M^-1 y1         (note the zeta on Bᵀ y1)
-    z2 = S^-1 t2 = schur_solve(t2)   (the SIGNED approximate Schur inverse)
-    z1 = M^-1 y1 - M^-1 B z2 = zeta y1 - zeta B z2
-  Dropping the zeta factors / the Schur sign (as a previous version did)
-  leaves sigma(P A) straddling zero and ~doubles the GMRES iteration count.
-
-  ``schur_solve``: ``t2 (N,6) -> z2 (N,6)`` applying ``-S~^-1`` for the
-  chosen Schur approximation ``S~`` (jacobi ``zeta I``, diagonal, Chebyshev,
-  IC(0)); it must be a fixed LINEAR map (required for GMRES).
-  """
-  def apply_pinv(x):
-    y1, y2 = x                       # y1 (N,11) moment, y2 (N,6) FU
-    t2 = y2 - zeta * bt_apply(y1)    # y2 - Bᵀ M^-1 y1
-    z2 = schur_solve(t2)             # S^-1 t2
-    z1 = zeta * y1                   # M^-1 y1
-    return (z1 - zeta * b_apply(z2), z2)
-  return apply_pinv
-
-
-def _cheb_bounds(stil, diag_S, *, zeta, power_iters, safety):
-  """(lo, hi) eigenvalue bounds of D^{-1/2} S~ D^{-1/2}, D = diag_S.
-
-  lo: rigorous lower bound zeta/max(diag_S) (R^nf_FU >= 0).
-  hi: safety * Rayleigh-quotient power-iteration estimate of lambda_max,
-      seeded with a fixed RANDOM vector (NOT the RHS, and NOT a structured
-      vector -- on a symmetric lattice a structured seed lies in an invariant
-      subspace that misses the dominant eigenvector, so ``hi`` underestimates
-      lambda_max and the Chebyshev polynomial diverges with degree).
-  """
-  lo = zeta / jnp.max(diag_S)
-  dinv_sqrt = jax.lax.rsqrt(diag_S)               # D^{-1/2}, (N,6)
-  # Fixed random seed: deterministic (keeps the preconditioner linear) but
-  # breaks lattice symmetry so power iteration finds the true lambda_max.
-  v = jax.random.normal(jax.random.PRNGKey(0), diag_S.shape, dtype=diag_S.dtype)
-  v = v / jnp.sqrt(jnp.vdot(v, v).real)
-  hi = lo
-  for _ in range(power_iters):
-    w = dinv_sqrt * stil(dinv_sqrt * v)           # D^{-1/2} S~ D^{-1/2} v
-    hi = jnp.vdot(v, w).real                       # Rayleigh quotient
-    nrm = jnp.sqrt(jnp.vdot(w, w).real)
-    v = w / jnp.maximum(nrm, 1e-300)
-  hi = jnp.maximum(hi * safety, lo * (1.0 + 1e-6))
-  return lo, hi
-
-
-def _make_cheb_schur_solve(diag_S, stil, lo, hi, degree):
-  """Jacobi-preconditioned degree-``degree`` Chebyshev approximation of S~^-1.
-
-  ``S~ = zeta I + R^nf_FU`` (SPD), applied matrix-free as ``stil(v)``.  All
-  applies are near-field (no FFTs) so the per-GMRES-iteration cost is small;
-  the win is fewer (expensive) GMRES iterations.  The spectral bounds
-  ``(lo, hi)`` of the Jacobi-scaled operator are computed ONCE per solve
-  (independent of the RHS), so the returned map is a fixed LINEAR operator --
-  required for GMRES.  Returns the POSITIVE solve ``t2 -> ~S~^-1 t2`` (the
-  caller wires the Schur sign).
-  """
-  theta = 0.5 * (hi + lo)
-  delta = 0.5 * (hi - lo)
-
-  def schur_solve(t2):
-    # Preconditioned Chebyshev iteration (Saad, Alg. 12.1) for S~ y = t2,
-    # D = diag_S as the inner Jacobi preconditioner.  Returns y ~ S~^-1 t2.
-    y = jnp.zeros_like(t2)
-    r = t2
-    p = jnp.zeros_like(t2)
-    alpha = 1.0 / theta
-    for i in range(degree):
-      z = r / diag_S
-      if i == 0:
-        p = z
-        alpha = 1.0 / theta
-      else:
-        beta = (delta * alpha * 0.5) ** 2
-        alpha = 1.0 / (theta - beta / alpha)
-        p = z + beta * p
-      y = y + alpha * p
-      r = r - alpha * stil(p)
-    return y
-
-  return schur_solve
-
-
-def _make_ic0_schur_solve(ic0):
-  """Signed Schur solve from the host RCM + incomplete-Cholesky factor.
-
-  ``ic0.solve`` applies ``S~^-1`` with ``S~ = zeta I + R~^nf_FU`` (positive
-  definite); the true Schur is ``S = -S~``, so ``z2 = S^-1 t2 =
-  -ic0.solve(t2)``.  The host solve is bridged into the traced GMRES via
-  ``jax.pure_callback``.
-  """
-  def _host_solve(v):
-    return np.asarray(ic0.solve(np.asarray(v, dtype=np.float64)),
-                      dtype=np.float64)
-
-  def schur_solve(t2):
-    flat = t2.reshape(-1)
-    z2flat = jax.pure_callback(
-        _host_solve, jax.ShapeDtypeStruct(flat.shape, REAL_DTYPE), flat)
-    return -z2flat.reshape(t2.shape)
-
-  return schur_solve
+class _FixedSystem(NamedTuple):
+  """Physical operators and inverse action for one fixed configuration."""
+  operator: Callable
+  preconditioner: sd_preconditioners.PreparedPreconditioner
+  nearfield_state: NearFieldState
+  rnf_FU: Callable
+  rnf_FE: Callable
+  rnf_SU: Callable
+  rnf_SE: Callable
 
 
 # ---------------------------------------------------------------------------
@@ -614,9 +535,11 @@ def build_saddle_solve(
     r_lub: Optional[float] = None,
     r_p: Optional[float] = None,
     preconditioner: str = 'cheb',
+    inner_cg_tol: float = 1e-3,
+    inner_cg_maxiter: Optional[int] = None,
     cheb_degree: int = 24,
-    cheb_power_iters: int = 12,
-    cheb_safety: float = 1.2,
+    ic0_max_neighbors: int = 32,
+    cheb_bound: str = 'gershgorin',
     fractional_coordinates: bool = True,
     nf_capacity_multiplier: Optional[float] = None,
     nf_extra_capacity: int = 0,
@@ -632,67 +555,64 @@ def build_saddle_solve(
       ``estimate_rpy_params`` (requires ``n_particles`` and ``phi``).
     n_particles, phi: needed only for ``xi`` estimation / cost-optimal split.
     tol: target accuracy used by the parameter estimator when ``xi`` is None.
-    gmres_tol: relative GMRES tolerance on the saddle residual.  NOTE that
-      ``jax``'s GMRES tests the *preconditioned* residual ``||M(b - Ax)||``
-      against ``max(tol ||b||, atol)`` with an unpreconditioned ``||b||``, so
-      the tolerance actually delivered on the true residual is looser than
-      ``tol`` by roughly the scale of ``M``.  The original FSD code monitors
-      the true residual instead; ``info['rel_residual']`` and
-      ``info['converged']`` report that (FSD-comparable) criterion, and a
-      warning is printed whenever it is not met.
-    gmres_restart, gmres_maxiter: Krylov basis size and number of restarts.
-      The default ``50 x 20 = 1000`` matches the original FSD code's restart
-      length and iteration limit.  Both of jax's GMRES loops are
-      ``lax.while_loop``s with early exit and the Krylov memory depends only
-      on ``restart``, so a larger ``maxiter`` costs nothing on solves that
-      converge -- it only buys headroom on the ones that would otherwise be
-      truncated silently.
-    gmres_solve_method: which of jax's two GMRES implementations to use,
-      ``'batched'`` (default) or ``'incremental'``.  They differ in how the
-      Krylov least-squares problem is solved *within* one restart:
+    gmres_tol: relative tolerance on the physical saddle residual
+      ``||b - A x|| <= max(tol ||b||, atol)``.  The solver is flexible GMRES
+      with the preconditioner on the right (:mod:`sd_krylov`), and it
+      recomputes this residual explicitly after every restart cycle, so the
+      scale of the preconditioner cannot weaken the criterion.  The reference
+      FSD code uses a nominal tolerance of 1e-3 with CUSP left-preconditioned
+      stopping; equal nominal tolerances therefore need not imply equal
+      accuracy.
+    gmres_restart, gmres_maxiter: Krylov basis size and number of restart
+      cycles.  The default ``50 x 20 = 1000`` keeps the original FSD iteration
+      budget.  The cycle loop exits as soon as the residual meets the target
+      and the Krylov memory depends only on ``restart`` (two ``17N x restart``
+      bases), so a larger ``maxiter`` costs nothing on solves that converge.
+    gmres_solve_method: when a restart cycle may stop, ``'batched'``
+      (default) or ``'incremental'``.  The names are those of jax's two GMRES
+      variants, whose stopping behaviour they reproduce; the arithmetic is the
+      same Givens-rotation least squares in both.
 
-      * ``'batched'`` builds the full ``restart``-dimensional basis and then
-        solves the least-squares problem from scratch.  It ignores the
-        within-restart tolerance entirely (jax's ``_gmres_batched`` does
-        ``del ptol``), so it always runs the full ``restart`` matvecs unless
-        it hits an exact Arnoldi breakdown -- and therefore routinely
-        *overshoots* the requested tolerance.
-      * ``'incremental'`` builds the QR incrementally with Givens rotations
-        and stops inside a restart as soon as its residual *estimate* meets
-        ``ptol``.
+      * ``'batched'`` completes every cycle of ``restart`` steps (it stops
+        early only on Arnoldi breakdown).  A solve that converges within one
+        cycle therefore lands far below ``gmres_tol``, at the price of the
+        full ``restart`` matvecs.
+      * ``'incremental'`` leaves the cycle once the residual estimate reaches
+        half the target, then verifies the explicit residual.  It delivers
+        the requested tolerance and no more.
 
-      **Keep the default.**  ``'incremental'``'s early exit looks like free
-      savings and is not: measured on a disordered N=108 phi=0.50 config
-      (min gap 0.073a, ``'cheb'`` preconditioner), matching the two on
-      *delivered* true residual rather than on the nominal tolerance gives
-
-        resid 3.5e-3: batched 13 matvecs | incremental 14
-        resid 4.7e-6: batched 33 matvecs | incremental 34
-        resid 1.8e-9: batched 53 matvecs | incremental 53   (2.09 s vs 2.62 s)
-
-      i.e. the same Krylov space and the same iteration count, plus a ~25%
-      wall-clock penalty from the per-iteration Givens work.  The apparent
-      speedup of ``'incremental'`` at a fixed nominal ``tol`` is entirely the
-      accuracy it declines to deliver.
-
-      The knob is exposed because the per-iteration overhead is
-      architecture-dependent (jax documents ``'batched'`` as the GPU-friendly
-      path, which is where this was measured to matter least), NOT because
-      warm-started solves want ``'incremental'`` -- they specifically do not;
-      see :func:`~jax_md.hydro.sd_brownian.rfd_drift`.
+      ``'batched'`` is the default: results computed at the default
+      tolerance owe part of their accuracy to that overshoot, and the
+      warm-started RFD solves rely on it; see
+      :func:`~jax_md.hydro.sd_brownian.rfd_drift`.  With ``'incremental'``,
+      choose ``gmres_tol`` from the convergence of the observable.
     r_lub: near-field cutoff (default ``4a``).
-    r_p: near-field truncation for the IC(0) Schur factor (default ``2.1a``).
-    preconditioner: default GMRES preconditioner.  ``'cheb'`` (the default) is
-      the fully on-device Jacobi-preconditioned **Chebyshev** semi-iteration on
-      the Schur block ``S~ = zeta I + R^nf_FU`` (matrix-free, no host work, no
-      ``jax.pure_callback``, jittable).  On disordered (physical) suspensions it
-      converges in fewer iterations than the host ``'ic0'`` factor; the
-      near-field couplings it captures matter exactly when neighbour gaps vary,
-      which is where ``'jacobi'`` collapses.  ``'jacobi'`` is the cruder pure
-      block-Jacobi ``S~ = zeta I`` (cheapest, but degrades badly on disordered
+    r_p: near-field truncation for IC(0) and inner-CG Schur approximations
+      (default ``2.1a``).
+    inner_cg_tol, inner_cg_maxiter: relative true-residual target and iteration
+      budget per close-pair Schur application. Defaults are 1e-3 and 10*(6N).
+      Nonpositive curvature or nonfinite inner arithmetic is reported as an
+      inner failure and prevents the main/drift convergence verdict from
+      passing. An inner solve that only ends above its tolerance (exhausted
+      budget, or float32 recurrence drift) is counted as a tolerance miss
+      and does not: the outer solve is accepted on its own true residual.
+    preconditioner: default saddle preconditioner. ``'cg'`` uses device-only
+      close-pair resistance plus drag and adaptive inner CG; it differs
+      between applications, which the flexible outer solver allows.
+      ``'cheb'`` (the default) is
+      the fully on-device Jacobi-scaled **Chebyshev** polynomial of
+      the Schur block ``S~ = Z + R^nf_FU`` (matrix-free, no host work, no
+      ``jax.pure_callback``, jittable). ``Z`` is the isolated-sphere drag on
+      ``[U | Omega]``, ``6 pi eta a`` and ``8 pi eta a^3``
+      (``sd_preconditioners.sphere_drag``). ``'ic0_sparse'`` uses RCM + IC(0) of
+      the truncated resistance plus drag, with one host setup callback per
+      configuration and device sparse triangular solves. Prepared factors can
+      be shared across the main and implicit drift solves. Neither method is
+      guaranteed to converge on every configuration. ``'jacobi'`` is the cruder pure
+      block-Jacobi ``S~ = Z`` (cheapest, but degrades badly on disordered
       dense configs).  ``'diag'`` is the diagonal-Schur
-      ``S~ = zeta I + diag(R^nf_FU)``.  ``'ic0'`` (RCM + zero-fill incomplete
-      Cholesky of the truncated Schur ``S~ = zeta I + R~^nf_FU``) is built
+      ``S~ = Z + diag(R^nf_FU)``.  ``'ic0'`` (RCM + zero-fill incomplete
+      Cholesky of the truncated Schur ``S~ = Z + R~^nf_FU``) is built
       host-side per configuration and applied via ``jax.pure_callback`` --
       accurate but it forces a device->host round trip per GMRES iteration and
       cannot run under ``jit``/``vmap``; keep it for validation/comparison only.
@@ -700,10 +620,19 @@ def build_saddle_solve(
     cheb_degree: number of Chebyshev iterations (matrix-free ``S~`` applies) per
       Schur solve for ``'cheb'`` (default 24).  Higher degree trades cheap
       near-field matvecs for fewer (expensive FFT) GMRES iterations.
-    cheb_power_iters: power iterations used once per solve to bound the largest
-      eigenvalue of the Jacobi-scaled Schur for ``'cheb'`` (default 12).
-    cheb_safety: multiplicative safety factor (>=1) on the estimated largest
-      eigenvalue so Chebyshev stays stable (default 1.2).
+    ic0_max_neighbors: sparse factor row storage capacity, expressed as particle
+      blocks (default 32). Overflow raises an error; entries are never dropped.
+    cheb_bound: certified upper end of the Chebyshev interval for ``'cheb'``,
+      computed once per configuration from the prepared near-field blocks.
+      ``'gershgorin'`` (default) is the row-sum Gershgorin bound of the
+      Jacobi-scaled ``Z + R^nf_FU`` (Saad 2003, Thm 4.6) with a formal
+      summation-rounding margin.  ``'block_gershgorin'`` takes the minimum
+      with the 6x6 block bound of Feingold & Varga (1962), Thm 2 -- tighter on
+      isolated close pairs, never looser, but costs one 6x6 ``eigh`` per
+      particle and one SVD per edge.
+      (A power-iteration estimate is not a bound: a Rayleigh quotient
+      underestimates ``lambda_max``, and Chebyshev amplifies modes above the
+      interval.)
     nf_capacity_multiplier: capacity headroom for the near-field ``r_lub``
       neighbor list.  ``None`` (default) inherits ``capacity_multiplier`` from
       ``rpy_kwargs`` (else 1.25).  This scales the near-field edge count ``E``,
@@ -740,23 +669,26 @@ def build_saddle_solve(
     ``solve_fn.mobility_tangent`` for a random-response directional derivative
     of the configuration-dependent mobility and stresslet.
   """
-  if preconditioner not in ('cheb', 'diag', 'ic0', 'jacobi'):
-    raise ValueError(
-        "preconditioner must be 'cheb', 'diag', 'ic0', or 'jacobi', got %r"
-        % (preconditioner,))
+  sd_preconditioners.validate(preconditioner)
+  inner_cg_maxiter = sd_preconditioners.validate_inner_cg(
+      inner_cg_tol, inner_cg_maxiter)
   cheb_degree = int(cheb_degree)
-  cheb_power_iters = int(cheb_power_iters)
-  cheb_safety = float(cheb_safety)
+  ic0_max_neighbors = int(ic0_max_neighbors)
+  if ic0_max_neighbors < 0:
+    raise ValueError('ic0_max_neighbors must be non-negative')
+  if cheb_bound not in sd_preconditioners.CHEB_BOUNDS:
+    raise ValueError('cheb_bound must be one of %r, got %r'
+                     % (sd_preconditioners.CHEB_BOUNDS, cheb_bound))
+  cheb_block = cheb_bound == 'block_gershgorin'
   default_preconditioner = preconditioner
-  if gmres_solve_method not in ('batched', 'incremental'):
-    raise ValueError(
-        "gmres_solve_method must be 'batched' or 'incremental', got %r"
-        % (gmres_solve_method,))
+  sd_krylov.validate_solve_method(gmres_solve_method)
   default_gmres_solve_method = gmres_solve_method
   displacement_fn = space_fns[0]
   box_fn = space_fns[2] if len(space_fns) > 2 else None
 
   zeta = 6.0 * math.pi * float(eta) * float(a)
+  # Isolated-sphere model of M^-1 used by every saddle preconditioner.
+  drag = sd_preconditioners.sphere_drag(float(a), float(eta))
   # Builder-level GMRES budget defaults (solve_fn shadows the names with its own
   # per-call override params, so capture them here for resolution).
   _default_gmres_restart = int(gmres_restart)
@@ -880,10 +812,6 @@ def build_saddle_solve(
       _make_grand_mv, wave_static=wave_static, a=a, xi=xi, eta=eta)
   make_rnf = functools.partial(_make_rnf, nf_apply)
 
-  # Block-Jacobi preconditioner (Schur approx S~ = zeta I): see
-  # :func:`_block_ldl_pinv` for the LDL derivation and the zeta/sign pitfalls.
-  jacobi_pinv = _block_ldl_pinv(zeta, lambda t2: -t2 / zeta)
-
   def _build_fixed_system(state, positions, current_box, pc, zero_nf,
                           ic0_obj=None, prepared_nf=None):
     """Build one fixed-configuration saddle operator and preconditioner.
@@ -895,56 +823,51 @@ def build_saddle_solve(
     grand_mv_flat = make_grand_mv(state.rpy, positions, current_box)
     nf_state = (state.nf if current_box is None else
                 dataclasses.replace(state.nf, box_matrix=current_box))
-    rnf_FU, rnf_FE, rnf_SU, rnf_SE, diag_FU = make_rnf(
+    factor, close_rnf = None, None
+    if pc in ('ic0_sparse', 'cg') and not zero_nf:
+      # Attach the close-pair data to the SAME prepared blocks the operator
+      # uses, so the near field is prepared once per configuration.
+      prepared_nf = prepare_preconditioner(
+          state, positions, prepared_nf, current_box=current_box,
+          preconditioner=pc)
+      factor = prepared_nf.ic0_factor
+      if pc == 'cg':
+        close_blocks = prepared_nf.cg_data
+        close_rnf = lambda v: apply_close_pair_blocks_FU(close_blocks, v)
+    rnf_FU, rnf_FE, rnf_SU, rnf_SE, diag_FU, cheb_upper = make_rnf(
         nf_state, positions, zero_nf, prepared=prepared_nf)
     apply_A = _saddle_operator(grand_mv_flat, rnf_FU)
+    preconditioner_fn = sd_preconditioners.build(
+        pc, drag=drag, b_apply=b_apply, bt_apply=bt_apply,
+        rnf=rnf_FU, diagonal=diag_FU, factor=factor, host_factor=ic0_obj,
+        zero_nearfield=zero_nf, cheb_degree=cheb_degree,
+        cheb_upper=lambda: cheb_upper(drag.rigid, cheb_block),
+        close_rnf=close_rnf, inner_cg_tol=inner_cg_tol,
+        inner_cg_maxiter=inner_cg_maxiter)
 
-    if pc == 'ic0' and not zero_nf:
-      preconditioner_fn = _block_ldl_pinv(
-          zeta, _make_ic0_schur_solve(ic0_obj))
-    elif pc in ('cheb', 'diag') and not zero_nf:
-      diag_S = zeta + diag_FU()
-      if pc == 'cheb':
-        def stil(v):
-          return zeta * v + rnf_FU(v)
-        lo, hi = _cheb_bounds(stil, diag_S, zeta=zeta,
-                              power_iters=cheb_power_iters,
-                              safety=cheb_safety)
-        cheb_solve = _make_cheb_schur_solve(
-            diag_S, stil, lo, hi, cheb_degree)
-        preconditioner_fn = _block_ldl_pinv(
-            zeta, lambda t2: -cheb_solve(t2))
-      else:
-        preconditioner_fn = _block_ldl_pinv(
-            zeta, lambda t2: -t2 / diag_S)
-    else:
-      preconditioner_fn = jacobi_pinv
-
-    return (apply_A, preconditioner_fn, nf_state,
-            rnf_FU, rnf_FE, rnf_SU, rnf_SE)
+    return _FixedSystem(apply_A, preconditioner_fn, nf_state,
+                        rnf_FU, rnf_FE, rnf_SU, rnf_SE)
 
   # -- Numeric body (shared by the eager IC(0) path and the jitted device path).
   # ``pc``/``zero_nf``/``ret_s``/``ret_r``/``tol_``/``atol_`` are static; for the
-  # on-device preconditioners (``'diag'``/``'jacobi'``) ``ic0_obj`` is None and
-  # the whole body is jittable, so a single XLA program covers the grand matvec
-  # (with wave FFTs), the near-field neighbor applies, and GMRES.
+  # JIT-compatible preconditioners ``ic0_obj`` is None. Sparse IC(0) can still
+  # require a host setup callback; its repeated inverse applications are on
+  # device, as are the grand/near-field matvecs and the FGMRES iterations.
   def _body_impl(state, positions_frac, fp6, e5, E_inf_mat, L_inf_mat,
                  current_box, slip_top, extra, x0,
                  pc, zero_nf, ret_s, ret_r, tol_, atol_, ic0_obj,
                  restart_, maxiter_, solve_method_, prepared_nf=None):
-    # ``prepared_nf`` is a TRACED trailing arg (a PreparedNearField pytree or
-    # None), deliberately after the static block so _STATIC_ARGNUMS is stable.
+    # ``prepared_nf`` is traced; the static configuration is named below.
     N = positions_frac.shape[0]
     dtype = REAL_DTYPE
-    (apply_A, M_op, _nf_state, _rnf_FU, rnf_FE, rnf_SU,
-     rnf_SE) = _build_fixed_system(
+    system = _build_fixed_system(
          state, positions_frac, current_box, pc, zero_nf,
          ic0_obj=ic0_obj, prepared_nf=prepared_nf)
-    b1, b2 = _saddle_rhs(fp6, e5, rnf_FE, slip_top=slip_top, extra=extra)
+    b1, b2 = _saddle_rhs(fp6, e5, system.rnf_FE, slip_top=slip_top, extra=extra)
 
-    x, conv_info = sparse_linalg.gmres(
-        apply_A, (b1, b2), x0=x0, tol=tol_, atol=atol_,
-        restart=int(restart_), maxiter=int(maxiter_), M=M_op,
+    x, krylov_info = sd_krylov.solve(
+        system.operator, (b1, b2), x0=x0, tol=tol_, atol=atol_,
+        restart=int(restart_), maxiter=int(maxiter_), M=system.preconditioner,
         solve_method=solve_method_)
 
     q11, u6 = x
@@ -955,7 +878,7 @@ def build_saddle_solve(
     # free) -- the original FSD code likewise computes it only on output.
     if ret_s:
       sff5 = stresslet_from_moment(q11)
-      S5 = sff5 - rnf_SU(u6) + rnf_SE(e5)
+      S5 = sff5 - system.rnf_SU(u6) + system.rnf_SE(e5)
     else:
       S5 = jnp.zeros((N, 5), dtype=dtype)
 
@@ -964,31 +887,26 @@ def build_saddle_solve(
     box = state.rpy.real.box_matrix if current_box is None else current_box
     U_inf, Omega_inf = _ambient_addback(L_inf_mat, positions_frac, box)
 
-    info = {'gmres_info': conv_info, 'U_inf': U_inf, 'Omega_inf': Omega_inf}
-    # Residual diagnostic, on-device (jnp, no host float) so the body stays
-    # jittable; costs one extra grand+near-field matvec -> gated by ``ret_r``.
+    info = {'gmres_info': _legacy_gmres_info(krylov_info['status']),
+            'U_inf': U_inf, 'Omega_inf': Omega_inf}
+    info.update({f'krylov_{key}': value
+                 for key, value in krylov_info.items()})
+    # The solver recomputes the physical residual b - A x after its last
+    # cycle, so the verdict costs no extra matvec; ``ret_r`` only selects
+    # whether it is reported (and warned about) here.
     if ret_r:
-      Ax = apply_A(x)
-      resid = (Ax[0] - b1, Ax[1] - b2)
-      res = jnp.sqrt(_pytree_dot(resid, resid))
-      bnorm = jnp.sqrt(_pytree_dot((b1, b2), (b1, b2)))
-      rel = res / jnp.maximum(bnorm, 1e-300)
+      rel = sd_solver_diagnostics.relative_residual(
+          krylov_info['residual_norm'], krylov_info['rhs_norm'])
       info['rel_residual'] = rel
-      # Convergence verdict on the TRUE residual -- the criterion the original
-      # FSD code monitors, NOT jax's internal preconditioned-residual test,
-      # which stops on ||M(b - Ax)|| and so can declare success while the true
-      # residual is O(1) on ill-conditioned (contact-degenerate) systems.  This
-      # is the only convergence signal the caller gets: jax's ``gmres_info`` is
-      # 0 unless the solution went NaN.
-      converged = res <= jnp.maximum(tol_ * bnorm, atol_)
-      info['converged'] = converged
-      _warn_nonconvergence(converged, rel, tol_, atol_)
+      info['converged'] = krylov_info['converged']
+      _warn_nonconvergence(krylov_info['converged'], rel, tol_, atol_)
     return U_rel, Omega_rel, S5, q11, info
 
   # Cache jitted device-path bodies keyed by their static configuration so the
   # XLA program is compiled once per (pc, flags, tol, gmres budget) combination,
   # not per call.
-  _STATIC_ARGNUMS = tuple(range(10, 20))  # pc..maxiter_, solve_method_
+  _STATIC_ARGNAMES = ('pc', 'zero_nf', 'ret_s', 'ret_r', 'tol_', 'atol_',
+                      'ic0_obj', 'restart_', 'maxiter_', 'solve_method_')
   _body_jit_cache = {}
 
   def _device_body(state, positions_frac, fp6, e5, E_inf_mat, L_inf_mat,
@@ -999,7 +917,7 @@ def build_saddle_solve(
            solve_method_)
     fn = _body_jit_cache.get(key)
     if fn is None:
-      fn = jax.jit(_body_impl, static_argnums=_STATIC_ARGNUMS)
+      fn = jax.jit(_body_impl, static_argnames=_STATIC_ARGNAMES)
       _body_jit_cache[key] = fn
     return fn(state, positions_frac, fp6, e5, E_inf_mat, L_inf_mat, current_box,
               slip_top, extra, x0,
@@ -1053,9 +971,9 @@ def build_saddle_solve(
       x0: optional warm-start ``(moment_flat11, u_rel6)`` pytree.
       zero_nearfield: if True, force ``R^nf = 0`` (degenerate check 1).
       preconditioner: override the builder default (``'cheb'``, ``'diag'``,
-        ``'ic0'`` or ``'jacobi'``).  ``'ic0'`` is built host-side from ``state``
-        and needs concrete positions; the on-device ones run under
-        ``jit``/``vmap``.
+        ``'ic0_sparse'``, ``'ic0'``, ``'cg'`` or ``'jacobi'``). ``'ic0'`` needs concrete
+        positions; all other paths support JIT. ``'ic0_sparse'`` uses a host
+        callback for setup, but device-side triangular applications.
       slip_top: optional far-field Brownian slip ``U^B`` ``(N,11)`` added to the
         RHS top block (Phase 3); default 0.  Covariance ``(2kT/dt) M_grand``.
       extra_force: optional generalized force ``(N,6)`` added inside the bottom
@@ -1077,12 +995,10 @@ def build_saddle_solve(
         same *absolute* residual regardless of warm-start -- the drift divides
         ``U_+ - U_-`` by a tiny ``eps`` and amplifies any residual asymmetry.
       gmres_solve_method: override the builder's ``'batched'`` /
-        ``'incremental'`` choice for this call.  Pass ``'incremental'`` on
-        warm-started solves -- see ``build_saddle_solve``.
-      return_residual: compute the true relative residual (one extra saddle
-        matvec).  Also gates ``info['converged']`` and the non-convergence
-        warning; the RFD displaced solves run to a fixed truncated budget by
-        design and pass ``False``.
+        ``'incremental'`` choice for this call -- see ``build_saddle_solve``.
+      return_residual: report the true relative residual, which the solver
+        has already computed, as ``info['rel_residual']`` and
+        ``info['converged']``, and warn on non-convergence.
 
     Returns:
       ``(U_rel, Omega_rel, S5, F_moments, info)`` -- relative velocities
@@ -1091,9 +1007,15 @@ def build_saddle_solve(
       relative frame; ``info['U_inf']`` carries the background-flow add-back.
       With ``return_residual=True`` the info dict also carries
       ``rel_residual`` (true ``||b - Ax|| / ||b||``) and ``converged`` (that
-      residual against ``max(tol ||b||, atol)``, the criterion the original
-      FSD code monitors).  Do NOT read ``info['gmres_info']`` as a convergence
-      flag -- jax sets it to 0 unless the solution is NaN.
+      residual against ``max(tol ||b||, atol)`` and no inner-solve breakdown).  The solver's
+      own diagnostics are always present under ``krylov_*`` keys (``status``:
+      0 converged, 1 not converged, -1 nonfinite; ``cycles``;
+      ``outer_iterations``; ``inner_iterations``; ``inner_failures``, the
+      inner solves that broke down; ``inner_tolerance_misses``, the inner
+      solves that ran cleanly but ended above their own tolerance, which do
+      not affect ``converged``; ``residual_norm``; ``rhs_norm``).  Do NOT read ``info['gmres_info']``
+      as a convergence flag: it is 0 unless the residual is
+      nonfinite.
     """
     # All optional array inputs -> concrete REAL_DTYPE arrays (zeros = absent).
     (positions_frac, fp6, e5, E_inf_mat, L_inf_mat,
@@ -1104,10 +1026,7 @@ def build_saddle_solve(
     current_box = _resolve_current_box(positions_frac, **shear_kwargs)
 
     pc = preconditioner if preconditioner is not None else default_preconditioner
-    if pc not in ('cheb', 'diag', 'ic0', 'jacobi'):
-      raise ValueError(
-          "preconditioner must be 'cheb', 'diag', 'ic0', or 'jacobi', got %r"
-          % (pc,))
+    sd_preconditioners.validate(pc)
     _tol = gmres_tol if tol is None else float(tol)
     _atol = 0.0 if atol is None else float(atol)
     _restart = (_default_gmres_restart if gmres_restart is None
@@ -1116,16 +1035,14 @@ def build_saddle_solve(
                 else int(gmres_maxiter))
     _solve_method = (default_gmres_solve_method if gmres_solve_method is None
                      else gmres_solve_method)
-    if _solve_method not in ('batched', 'incremental'):
-      raise ValueError(
-          "gmres_solve_method must be 'batched' or 'incremental', got %r"
-          % (_solve_method,))
+    sd_krylov.validate_solve_method(_solve_method)
 
     # IC(0) stays eager (host RCM + scipy factor + pure_callback triangular
     # solves); the on-device preconditioners run the cached jitted body.
     if pc == 'ic0' and not zero_nearfield:
       ic0_obj = (ic0 if ic0 is not None
-                 else build_ic0_from_state(state, a, eta, r_p=r_p, zeta=zeta))
+                 else build_ic0_from_state(state, a, eta, r_p=r_p,
+                                           zeta=drag.rigid))
       return _body_impl(
           state, positions_frac, fp6, e5, E_inf_mat, L_inf_mat, current_box,
           slip_arr, extra, x0,
@@ -1178,10 +1095,10 @@ def build_saddle_solve(
           (direction6.shape,))
 
     pc = preconditioner if preconditioner is not None else default_preconditioner
-    if pc not in ('cheb', 'diag', 'jacobi'):
+    if pc not in ('cheb', 'diag', 'ic0_sparse', 'jacobi', 'cg'):
       raise ValueError(
-          "implicit mobility tangent requires an on-device preconditioner "
-          "('cheb', 'diag', or 'jacobi'), got %r" % (pc,))
+          "implicit mobility tangent requires a JIT-compatible preconditioner "
+          "('cheb', 'diag', 'ic0_sparse', 'cg', or 'jacobi'), got %r" % (pc,))
     _tol = gmres_tol if tol is None else float(tol)
     _atol = 0.0 if atol is None else float(atol)
     _restart = (_default_gmres_restart if gmres_restart is None
@@ -1190,14 +1107,10 @@ def build_saddle_solve(
                 else int(gmres_maxiter))
     _solve_method = (default_gmres_solve_method if gmres_solve_method is None
                      else gmres_solve_method)
-    if _solve_method not in ('batched', 'incremental'):
-      raise ValueError(
-          "gmres_solve_method must be 'batched' or 'incremental', got %r"
-          % (_solve_method,))
+    sd_krylov.validate_solve_method(_solve_method)
 
     current_box = _resolve_current_box(positions, **shear_kwargs)
-    (apply_A, M_op, nf_state, _rnf_FU, _rnf_FE, rnf_SU,
-     _rnf_SE) = _build_fixed_system(
+    system = _build_fixed_system(
          state, positions, current_box, pc, False,
          prepared_nf=prepared_nf)
 
@@ -1207,9 +1120,9 @@ def build_saddle_solve(
     rhs = (zeros11, -direction6)
 
     def solve_rhs(linear_rhs):
-      return sparse_linalg.gmres(
-          apply_A, linear_rhs, x0=zero_x, tol=_tol, atol=_atol,
-          restart=_restart, maxiter=_maxiter, M=M_op,
+      return sd_krylov.solve(
+          system.operator, linear_rhs, x0=zero_x, tol=_tol, atol=_atol,
+          restart=_restart, maxiter=_maxiter, M=system.preconditioner,
           solve_method=_solve_method)
 
     response, response_info = solve_rhs(rhs)
@@ -1233,8 +1146,8 @@ def build_saddle_solve(
       return top, zeros6
 
     def near_part(pos):
-      rnf_FU, _fe, _su, _se, _diag = make_rnf(
-          nf_state, pos, False)
+      rnf_FU, _fe, _su, _se, _diag, _upper = make_rnf(
+          system.nearfield_state, pos, False)
       return zeros11, -rnf_FU(u6)
 
     _, real_dot = jax.jvp(
@@ -1250,10 +1163,11 @@ def build_saddle_solve(
     q11_dot, u6_dot = tangent
 
     if return_stresslet:
-      stresslet_dot = stresslet_from_moment(q11_dot) - rnf_SU(u6_dot)
+      stresslet_dot = stresslet_from_moment(q11_dot) - system.rnf_SU(u6_dot)
 
       def explicit_stresslet(pos):
-        _fu, _fe, su, _se, _diag = make_rnf(nf_state, pos, False)
+        _fu, _fe, su, _se, _diag, _upper = make_rnf(
+            system.nearfield_state, pos, False)
         return -su(u6)
 
       _, explicit_dot = jax.jvp(
@@ -1263,35 +1177,31 @@ def build_saddle_solve(
       stresslet_dot = jnp.zeros((N, 5), dtype=REAL_DTYPE)
 
     info = {
-        'response_gmres_info': response_info,
-        'tangent_gmres_info': tangent_info,
+        'response_gmres_info': _legacy_gmres_info(response_info['status']),
+        'tangent_gmres_info': _legacy_gmres_info(tangent_info['status']),
     }
+    for prefix, diagnostics in [('response', response_info),
+                                ('tangent', tangent_info)]:
+      info.update({f'{prefix}_krylov_{key}': value
+                   for key, value in diagnostics.items()})
     if return_residual:
-      def residual_verdict(solution, linear_rhs):
-        """``(rel_residual, converged)`` on the TRUE residual.
-
-        Same criterion as the deterministic body: jax's ``gmres_info`` is 0
-        unless the solution went NaN, and its internal test is on the
-        *preconditioned* residual, so neither is a convergence signal.
-        """
-        residual = jax.tree.map(
-            lambda actual, target: actual - target,
-            apply_A(solution), linear_rhs)
-        norm = jnp.sqrt(_pytree_dot(residual, residual))
-        rhs_norm = jnp.sqrt(_pytree_dot(linear_rhs, linear_rhs))
-        rel = norm / jnp.maximum(rhs_norm, 1e-300)
-        return rel, norm <= jnp.maximum(_tol * rhs_norm, _atol)
-
-      response_rel, response_ok = residual_verdict(response, rhs)
-      tangent_rel, tangent_ok = residual_verdict(tangent, tangent_rhs)
+      # Same physical-residual verdict as the main solve, read from the
+      # solver (no extra matvec).
+      response_rel = sd_solver_diagnostics.relative_residual(
+          response_info['residual_norm'], response_info['rhs_norm'])
+      tangent_rel = sd_solver_diagnostics.relative_residual(
+          tangent_info['residual_norm'], tangent_info['rhs_norm'])
       info['response_rel_residual'] = response_rel
       info['tangent_rel_residual'] = tangent_rel
-      info['converged'] = jnp.logical_and(response_ok, tangent_ok)
+      info['converged'] = jnp.logical_and(
+          response_info['converged'], tangent_info['converged'])
       # Unlike the RFD displaced solves (truncated by design), these two run at
       # the full budget, so a failure here is a real one -- warn as the
       # deterministic solve does.
-      _warn_nonconvergence(response_ok, response_rel, _tol, _atol)
-      _warn_nonconvergence(tangent_ok, tangent_rel, _tol, _atol)
+      _warn_nonconvergence(
+          response_info['converged'], response_rel, _tol, _atol)
+      _warn_nonconvergence(
+          tangent_info['converged'], tangent_rel, _tol, _atol)
     return u6_dot, stresslet_dot, info
 
   # -- Eager iteration-count harness (check 3; runs outside JIT) -----------
@@ -1308,14 +1218,18 @@ def build_saddle_solve(
   ):
     """Count GMRES iterations for the saddle solve under a given preconditioner.
 
-    Runs an eager (non-JIT) ``scipy.sparse.linalg.gmres`` so the IC(0) factor and
-    its triangular solves are validated as a *property of the preconditioned
-    operator* (Fiore & Swan Fig. 1) without forcing a host callback inside JIT.
+    Runs eager ``scipy.sparse.linalg.gmres`` using the same preconditioner
+    factory as the production solve. This diagnostic measures iteration
+    counts, not production performance.
 
     ``preconditioner`` in ``{'none', 'jacobi', 'cheb', 'ic0'}``.  Returns
     ``(n_iter, rel_residual, diag)``.
     """
     import scipy.sparse.linalg as spla
+    if preconditioner not in ('none', 'jacobi', 'cheb', 'ic0'):
+      raise ValueError(
+          'count_iterations supports none/jacobi/cheb/ic0; the production '
+          "solve reports info['krylov_outer_iterations'] for every choice")
 
     # Same input normalization as solve_fn (slip/extra/x0 unused here).
     (positions_frac, fp6, e5, _E_inf_mat, _L_inf_mat,
@@ -1324,7 +1238,7 @@ def build_saddle_solve(
     N = positions_frac.shape[0]
 
     grand_mv_flat = make_grand_mv(state.rpy, positions_frac)
-    rnf_FU, rnf_FE, _su, _se, diag_FU = make_rnf(
+    rnf_FU, rnf_FE, _su, _se, diag_FU, cheb_upper = make_rnf(
         state.nf, positions_frac, False)
 
     nm, nf6 = 11 * N, 6 * N
@@ -1351,37 +1265,20 @@ def build_saddle_solve(
 
     M_op = None
     diag = {'relaxed': 0.0, 'preconditioner': preconditioner}
-    if preconditioner == 'jacobi':
-      def mjac(v):
-        z1, z2 = jacobi_pinv(split(v))
-        return join(z1, z2)
-      M_op = spla.LinearOperator((nm + nf6, nm + nf6), matvec=mjac)
-    elif preconditioner == 'cheb':
-      # Same on-device Chebyshev Schur operator the jitted solve uses, applied
-      # eagerly to a flat scipy vector.
-      diag_S = zeta + diag_FU()
-      def stil(vv):
-        return zeta * vv + rnf_FU(vv)
-      lo, hi = _cheb_bounds(stil, diag_S, zeta=zeta,
-                            power_iters=cheb_power_iters, safety=cheb_safety)
-      cheb_solve = _make_cheb_schur_solve(diag_S, stil, lo, hi, cheb_degree)
-      cheb_pinv = _block_ldl_pinv(zeta, lambda t2: -cheb_solve(t2))
-      def mcheb(v):
-        z1, z2 = cheb_pinv(split(v))
-        return join(z1, z2)
-      M_op = spla.LinearOperator((nm + nf6, nm + nf6), matvec=mcheb)
-    elif preconditioner == 'ic0':
-      ic0 = build_ic0_from_state(state, a, eta, r_p=r_p, zeta=zeta)
-      diag['relaxed'] = ic0.relaxed
-      def mic0(v):
-        q11, u6 = split(v)
-        # ic0.solve applies S~^-1 with S~ = zeta I + R~^nf_FU (positive);
-        # the true Schur is S = -S~, so z2 = S^-1 t2 = -ic0.solve(t2).
-        t2 = np.asarray(u6 - zeta * bt_apply(q11)).ravel()   # y2 - Bᵀ M^-1 y1
-        z2 = jnp.asarray(-ic0.solve(t2).reshape(N, 6), REAL_DTYPE)
-        z1 = zeta * q11                                       # M^-1 y1
-        return join(z1 - zeta * b_apply(z2), z2)
-      M_op = spla.LinearOperator((nm + nf6, nm + nf6), matvec=mic0)
+    if preconditioner in ('jacobi', 'cheb', 'ic0'):
+      host_factor = None
+      if preconditioner == 'ic0':
+        host_factor = build_ic0_from_state(state, a, eta, r_p=r_p,
+                                           zeta=drag.rigid)
+        diag['relaxed'] = host_factor.relaxed
+      inverse = sd_preconditioners.build(
+          preconditioner, drag=drag, b_apply=b_apply, bt_apply=bt_apply,
+          rnf=rnf_FU, diagonal=diag_FU, host_factor=host_factor,
+          cheb_degree=cheb_degree,
+          cheb_upper=lambda: cheb_upper(drag.rigid, cheb_block))
+      def precondition(v):
+        return join(*inverse(split(v)))
+      M_op = spla.LinearOperator((nm + nf6, nm + nf6), matvec=precondition)
 
     count = [0]
     def cb(_pr):
@@ -1393,10 +1290,27 @@ def build_saddle_solve(
     rel = float(np.linalg.norm(A_op.matvec(x) - b) / max(np.linalg.norm(b), 1e-300))
     return count[0], rel, diag
 
+  def prepare_preconditioner(state, positions, prepared=None, *, current_box=None,
+                            preconditioner=None):
+    """Build reusable inverse data for one fixed position/box configuration."""
+    pc = default_preconditioner if preconditioner is None else preconditioner
+    sd_preconditioners.validate(pc)
+    nf_state = state.nf if current_box is None else dataclasses.replace(
+        state.nf, box_matrix=current_box)
+    if prepared is None:
+      prepared = nf_apply.prepare(nf_state, positions)
+    return sd_preconditioners.prepare_data(
+        pc, prepared, positions, nf_state.box_matrix,
+        fractional=fractional_coordinates, r_p=r_p, drag=drag,
+        ic0_max_neighbors=ic0_max_neighbors)
+
+  solve_fn.prepare_preconditioner = prepare_preconditioner
+  solve_fn.default_preconditioner = default_preconditioner
   solve_fn.count_iterations = count_iterations
   solve_fn.mobility_tangent = mobility_tangent
   solve_fn.refresh_state = refresh_state
   solve_fn.zeta = zeta
+  solve_fn.drag = drag
   solve_fn.r_p = r_p
   # Exposed for the Phase-3 Brownian builder (sd_brownian.py): the resolved
   # Ewald split, the near-field apply, and the physical scales.
@@ -1416,222 +1330,3 @@ def build_saddle_solve(
 
   return init_fn, solve_fn
 
-
-def _pytree_dot(a, b):
-  return sum(jnp.vdot(ai, bi) for ai, bi in zip(a, b)).real
-
-
-# ===========================================================================
-# Stage-2 preconditioner: host-side RCM + IC(0) on the truncated Schur S~.
-#
-# These run on host (numpy/scipy) once per configuration -- the sparsity
-# pattern, RCM ordering and incomplete Cholesky have no native JAX form.  The
-# resulting factor is applied via two triangular solves.  Built for *correctness
-# and the N-independent iteration-count claim* (Phase 2); not production-fast.
-# ===========================================================================
-class _ICholFailure(Exception):
-  """Raised when IC(0) hits a non-positive pivot (triggers relaxation)."""
-
-
-def _min_image_cart(cart, box):
-  """All pairwise minimum-image displacements; ``out[i,j] = r_j - r_i`` (i->j)."""
-  inv = np.linalg.inv(box)
-  frac = cart @ inv.T
-  d = frac[None, :, :] - frac[:, None, :]      # (N,N,3) fractional j - i
-  d -= np.round(d)
-  return d @ box.T                              # cartesian (N,N,3)
-
-
-def assemble_stilde(cart, box, a, eta, r_p, zeta):
-  """Truncated approximate Schur ``S~ = zeta I + R~^nf_FU`` as a scipy CSR.
-
-  ``R~^nf_FU`` is the 6N x 6N near-field FU resistance restricted to pairs within
-  ``r_p`` (default 2.1a, <=12 neighbours).  Built on host from the same per-pair
-  operators the matrix-free near-field uses, so the truncation is consistent.
-  """
-  cart = np.asarray(cart, dtype=np.float64)
-  box = np.asarray(box, dtype=np.float64)
-  N = cart.shape[0]
-  disp = _min_image_cart(cart, box)            # (N,N,3)
-  r2 = np.sum(disp * disp, axis=-1)
-  blocks = {}                                   # (i,j) -> 6x6
-  diag = np.zeros((N, 6, 6))
-  r_p2 = float(r_p) ** 2
-  for i in range(N):
-    js = np.where((r2[i] < r_p2) & (r2[i] > 1e-12))[0]
-    if js.size == 0:
-      continue
-    rij = disp[i, js]                           # (k,3) i->j
-    r = np.sqrt(r2[i, js])
-    rhat = rij / r[:, None]
-    scal = np.asarray(nf_table.interpolate_scalars(jnp.asarray(r), a))
-    R_self, R_cross = _build_pair_operators(
-        jnp.asarray(rhat), jnp.asarray(scal), a, eta)
-    R_self = np.asarray(R_self)[:, :6, :6]
-    R_cross = np.asarray(R_cross)[:, :6, :6]
-    diag[i] += R_self.sum(axis=0)
-    for k, j in enumerate(js):
-      blocks[(i, int(j))] = blocks.get((i, int(j)), np.zeros((6, 6))) + R_cross[k]
-  for i in range(N):
-    blocks[(i, i)] = diag[i] + zeta * np.eye(6)
-
-  rows, cols, vals = [], [], []
-  for (i, j), blk in blocks.items():
-    base_i, base_j = 6 * i, 6 * j
-    for r_ in range(6):
-      for c_ in range(6):
-        v = blk[r_, c_]
-        if v != 0.0:
-          rows.append(base_i + r_)
-          cols.append(base_j + c_)
-          vals.append(v)
-  S = sp.csr_matrix((vals, (rows, cols)), shape=(6 * N, 6 * N))
-  return 0.5 * (S + S.T)                        # symmetrize tiny asymmetries
-
-
-def nearfield_FU_diagonal(cart, box, a, eta, r_lub):
-  """Per-DOF diagonal of the *full* ``R^nf_FU`` and the neighborless mask.
-
-  Returns ``(diag6 (N,6), has_neighbor (N,) bool)``: the six diagonal entries
-  of each particle's ``6x6`` FU self block, and whether the particle has any
-  neighbor within ``r_lub``.  Used by the Phase-3 near-field Brownian sampler to
-  build the diagonal scaling ``D`` (small/large/zero cases) and the neighborless
-  projector ``Proj`` / conditioning shift ``Shift_nn``.
-
-  Shares the cutoff membership (strict ``r2 < r_lub^2``) and the
-  ``interpolate_scalars`` + ``_build_pair_operators`` path with the matrix-free
-  matvec (``sd_nearfield._core``), so "my diagonal is exactly zero" agrees with
-  "I do not contribute" bit-for-bit at the cutoff.  This is why ``Proj`` zeros
-  exactly the rows that vanish in the operator -- no covariance error at ``r_lub``.
-  """
-  cart = np.asarray(cart, dtype=np.float64)
-  box = np.asarray(box, dtype=np.float64)
-  N = cart.shape[0]
-  disp = _min_image_cart(cart, box)             # (N,N,3), out[i,j] = r_j - r_i
-  r2 = np.sum(disp * disp, axis=-1)
-  r_lub2 = float(r_lub) ** 2
-  diag6 = np.zeros((N, 6))
-  has_neighbor = np.zeros((N,), dtype=bool)
-  for i in range(N):
-    js = np.where((r2[i] < r_lub2) & (r2[i] > 1e-12))[0]
-    if js.size == 0:
-      continue
-    has_neighbor[i] = True
-    rij = disp[i, js]                            # (k,3) i->j
-    r = np.sqrt(r2[i, js])
-    rhat = rij / r[:, None]
-    scal = np.asarray(nf_table.interpolate_scalars(jnp.asarray(r), a))
-    R_self, _ = _build_pair_operators(
-        jnp.asarray(rhat), jnp.asarray(scal), a, eta)
-    self_block = np.asarray(R_self)[:, :6, :6].sum(axis=0)   # (6,6)
-    diag6[i] = np.diag(self_block)
-  return diag6, has_neighbor
-
-
-def _ic0(A_csc, relax=0.0):
-  """Incomplete Cholesky, zero fill-in, of SPD ``A`` (lower factor ``L``).
-
-  ``L`` has the lower-triangular sparsity pattern of ``A``; ``relax`` is added
-  to the diagonal first (adaptive relaxation guarantees existence).  Raises
-  :class:`_ICholFailure` on a non-positive pivot.
-  """
-  A = sp.csc_matrix(A_csc)
-  n = A.shape[0]
-  L = sp.tril(A, format='csc').copy().astype(np.float64)
-  if relax:
-    L = sp.csc_matrix(L + relax * sp.eye(n, format='csc'))
-  indptr, indices, data = L.indptr, L.indices, L.data
-  pos_of = [dict() for _ in range(n)]
-  for j in range(n):
-    for p in range(indptr[j], indptr[j + 1]):
-      pos_of[j][indices[p]] = p
-  for k in range(n):
-    dkk = data[pos_of[k][k]]
-    if dkk <= 0.0:
-      raise _ICholFailure()
-    dkk = math.sqrt(dkk)
-    data[pos_of[k][k]] = dkk
-    for p in range(indptr[k], indptr[k + 1]):
-      if indices[p] > k:
-        data[p] /= dkk
-    for p in range(indptr[k], indptr[k + 1]):
-      i = indices[p]
-      if i <= k:
-        continue
-      lik = data[p]
-      crp = pos_of[i]                            # column j == i
-      for p2 in range(indptr[k], indptr[k + 1]):
-        m = indices[p2]
-        if m < i:
-          continue
-        q = crp.get(m)
-        if q is not None:
-          data[q] -= lik * data[p2]
-  return sp.csc_matrix((data, indices, indptr), shape=(n, n))
-
-
-class Ic0Preconditioner:
-  """RCM-reordered IC(0) factor of ``S~`` with two-triangular-solve apply.
-
-  ``relaxed`` reports the diagonal relaxation that was needed (0.0 ideally);
-  a nonzero value degrades the factor toward block-Jacobi (safe direction) and
-  is a prime suspect if the iteration count grows with N.
-  """
-
-  def __init__(self, stilde_csr, zeta, *, max_relax_doublings=20):
-    self.zeta = float(zeta)
-    n = stilde_csr.shape[0]
-    self.perm = reverse_cuthill_mckee(sp.csc_matrix(stilde_csr), symmetric_mode=True)
-    P = stilde_csr.tocsr()[self.perm][:, self.perm]
-    relax, L = 0.0, None
-    trial = 0.0
-    for _ in range(max_relax_doublings + 1):
-      try:
-        L = _ic0(P, relax=trial)
-        relax = trial
-        break
-      except _ICholFailure:
-        trial = self.zeta if trial == 0.0 else trial * 2.0
-    if L is None:
-      raise RuntimeError('IC(0) failed to factor even after relaxation.')
-    self.relaxed = relax
-    self.L = sp.csr_matrix(L)
-    self.LT = sp.csr_matrix(L.T)
-    self.inv_perm = np.argsort(self.perm)
-
-  def solve(self, b):
-    """Apply ``S~^{-1} ~ P^T L^{-T} L^{-1} P`` to a ``(6N,)`` vector."""
-    b = np.asarray(b, dtype=np.float64)
-    bp = b[self.perm]
-    w = spsolve_triangular(self.L, bp, lower=True)
-    u = spsolve_triangular(self.LT, w, lower=False)
-    out = np.empty_like(b)
-    out[self.perm] = u
-    return out
-
-  # -- Forward / inverse triangular applies in the RCM-permuted ordering -----
-  # These expose the factor pieces the Phase-3 near-field Brownian square root
-  # needs (sd_brownian.py): the Lanczos operator uses L^{-1}, L^{-T}; the
-  # unwind uses the forward L.  All act on vectors already in *permuted*
-  # ordering (caller permutes at the boundary via ``perm`` / ``inv_perm``).
-  def apply_L(self, x):
-    """``L @ x`` (forward, lower-triangular) in permuted ordering."""
-    return self.L @ np.asarray(x, dtype=np.float64)
-
-  def apply_L_inv(self, x):
-    """``L^{-1} x`` (lower-triangular solve) in permuted ordering."""
-    return spsolve_triangular(self.L, np.asarray(x, dtype=np.float64),
-                              lower=True)
-
-  def apply_LT_inv(self, x):
-    """``L^{-T} x`` (upper-triangular solve) in permuted ordering."""
-    return spsolve_triangular(self.LT, np.asarray(x, dtype=np.float64),
-                              lower=False)
-
-
-def build_ic0_from_state(state, a, eta, *, r_p, zeta):
-  """Convenience: build :class:`Ic0Preconditioner` for a ``SaddleState``."""
-  box = np.asarray(state.rpy.real.box_matrix, dtype=np.float64)
-  cart = np.asarray(state.positions, dtype=np.float64) @ box.T
-  stilde = assemble_stilde(cart, box, a, eta, r_p, zeta)
-  return Ic0Preconditioner(stilde, zeta)

@@ -373,6 +373,13 @@ roughness clamp beyond the production table's minimum gap of `1e-8`. In
 float32, `REGULARIZATION_INDEX` selects the first row at or above a gap of
 `1e-5`, avoiding unresolved center-to-center spacing near `r/a = 2`.
 
+Set `JAX_MD_SD_MIN_GAP` before importing `jax_md.hydro` to raise this minimum
+gap. Its value is the surface gap in units of the radius `a`; the code respects
+the precision floor and rounds upward to the next available table row. For
+example, `JAX_MD_SD_MIN_GAP=0.001` selects a gap near `0.00100896` in the
+committed table. Below that gap the resistance is constant. This changes both
+the physical resistance and its Brownian covariance.
+
 ### Interpolation
 
 Given a separation `r`, `interpolate_scalars` computes:
@@ -639,19 +646,24 @@ The exact saddle Schur complement is expensive because it contains `M^{-1}`.
 The preconditioners approximate
 
 ```text
-M^{-1} ~= zeta I,   zeta = 6 pi eta a,
-S_tilde = zeta I + R^nf_FU.
+M^{-1} ~= D = diag(6 pi eta a, 4 pi eta a^3, (20/3) pi eta a^3),
+S_tilde = Z + R^nf_FU,   Z = B^T D B = diag(6 pi eta a, 8 pi eta a^3).
 ```
+
+`D` is the inverse self mobility of one isolated sphere on the force,
+antisymmetric-couplet and symmetric-couplet rows of the moment layout, and
+`Z` is its Stokes drag on translation and rotation
+(`sd_preconditioners.sphere_drag`).
 
 The code uses a block-LDL inverse of the approximate saddle matrix. The
 available Schur approximations are:
 
 | Name | Description |
 | --- | --- |
-| `jacobi` | Uses only `zeta I`. Cheapest and weakest. |
-| `diag` | Uses `zeta I + diag(R^nf_FU)`. Fully on-device. |
-| `cheb` | Default. Matrix-free Chebyshev semi-iteration on `zeta I + R^nf_FU`, Jacobi-scaled. Fully on-device and jittable. |
-| `ic0` | Host-side RCM plus zero-fill incomplete Cholesky of a truncated `zeta I + R^nf_FU` with cutoff `r_p = 2.1a` by default. Good for validation, not the default production path. |
+| `jacobi` | Uses only `Z`. Cheapest and weakest. |
+| `diag` | Uses `Z + diag(R^nf_FU)`. Fully on-device. |
+| `cheb` | Default. Matrix-free second-kind Chebyshev polynomial of `Z + R^nf_FU`, Jacobi-scaled. Fully on-device and jittable. |
+| `ic0` | Host-side RCM plus zero-fill incomplete Cholesky of a truncated `Z + R^nf_FU` with cutoff `r_p = 2.1a` by default. Good for validation, not the default production path. |
 
 The `ic0` path mirrors FSD's RCM/incomplete-Cholesky preconditioner most
 closely, but it uses SciPy on the host and is applied through `jax.pure_callback`.
@@ -1071,35 +1083,52 @@ r_p   = 2.1a
 ```
 
 `r_lub` is the full lubrication cutoff. `r_p` is only the truncated cutoff for
-the optional `ic0` preconditioner.
+the optional `ic0`, `ic0_sparse` and `cg` preconditioners.
 
 ### Solver tolerances
 
-The deterministic saddle solve uses GMRES. Important knobs:
+The deterministic saddle solve uses restarted flexible GMRES with the
+preconditioner on the right (`sd_krylov.py`, `sd_fgmres.py`). Important knobs:
 
-- `gmres_tol`: relative tolerance for the main solve.
+- `gmres_tol`: relative tolerance on the physical residual of the main solve.
+  The residual is not the velocity error: on contact-rich configurations a
+  residual just below the default `1e-3` can leave velocity errors of tens
+  of per cent (see [`PRECONDITIONERS.md`](PRECONDITIONERS.md)).
 - `gmres_restart`, `gmres_maxiter`: Krylov budget, default `50 x 20 = 1000`
-  iterations (the same budget as the original FSD code). Both of jax's GMRES
-  loops exit early and the Krylov memory depends only on `restart`, so the
-  cap costs nothing on solves that converge.
-- `preconditioner`: default `'cheb'`.
-- `cheb_degree`, `cheb_power_iters`, `cheb_safety`: default Chebyshev Schur
-  controls.
+  iterations (the same budget as the original FSD code). The cycle loop exits
+  as soon as the residual meets the target and the Krylov memory depends only
+  on `restart`, so the cap costs nothing on solves that converge.
+- `gmres_solve_method`: `'batched'` (default) completes every restart cycle
+  and so usually lands far below `gmres_tol`; `'incremental'` leaves a cycle
+  at the requested tolerance. Keep `'batched'` for the RFD solves.
+- `preconditioner`: default `'cheb'`; see
+  [`PRECONDITIONERS.md`](PRECONDITIONERS.md) for the other choices.
+- `cheb_degree`, `cheb_bound`: default Chebyshev Schur controls. The
+  interval's upper end is a certified Gershgorin bound computed from the
+  prepared near-field blocks (`'gershgorin'`, default; `'block_gershgorin'`
+  also takes the minimum with the Feingold–Varga block bound).
 
-Note that `gmres_tol` does not mean quite what it says. jax's GMRES stops on
-the *preconditioned* residual `||M(b - Ax)||` compared against
-`max(tol ||b||, atol)` with an unpreconditioned `||b||`, so the accuracy
-delivered on the true residual is looser than `tol` by roughly the scale of
-`M`; the original FSD code monitors the true residual instead. Every solve
-with `return_residual=True` (the default) therefore reports
+The solver stops on the true residual: it recomputes `b - Ax` after every
+restart cycle and compares it with `max(tol ||b||, atol)`. Right
+preconditioning keeps the scale of the preconditioner out of that test. The
+original FSD code instead stops on CUSP's left-preconditioned residual
+estimate `||M (b - Ax)||` compared with `tol ||b||`, so equal nominal
+tolerances need not give equal accuracy. Every solve with `return_residual=True` (the default) reports
 
 - `info['rel_residual']`: the true `||b - Ax|| / ||b||`, and
-- `info['converged']`: that residual against `max(tol ||b||, atol)`,
+- `info['converged']`: that residual against `max(tol ||b||, atol)`, with no
+  inner-solve breakdown,
 
-and prints a warning when the solve returns unconverged. `info['gmres_info']`
-is jax's own flag and is 0 unless the solution is NaN — it is not a
-convergence signal. The RFD displaced solves retain their bounded budget but
-now report both true residuals and participate in the step failure policy.
+and prints a warning when the solve returns unconverged. The solver's own
+counters are under `info['krylov_*']` (`status`, `cycles`,
+`outer_iterations`, `inner_iterations`, `inner_failures`,
+`inner_tolerance_misses`); an inner solve that only misses its own tolerance
+is counted but does not affect `converged`. `status` is 0 for
+converged, 1 for finite non-convergence and -1 for a non-finite residual.
+`info['gmres_info']` is 0 unless the residual is non-finite; it is not a
+convergence signal. The RFD displaced solves retain
+their bounded budget but report both true residuals and participate in the
+step failure policy.
 
 ### Failed steps and persistent diagnostics
 

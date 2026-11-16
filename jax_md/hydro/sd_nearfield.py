@@ -335,6 +335,11 @@ class PreparedNearField(NamedTuple):
       dimensional FU scalars for analytic Brownian sampling. Live unordered
       pairs are packed into a fixed-capacity buffer; padding is exactly zero.
     pair_receivers, pair_senders: ``(E//2,)`` unordered-pair endpoints.
+    ic0_factor, cg_data: optional saddle-preconditioner data attached by
+      ``sd_preconditioners.prepare_data`` (``None`` otherwise), so one
+      prepared object can be shared by every solve at a configuration. They
+      are valid only at this position/box configuration and are never read by
+      the physical near-field kernels.
 
   TODO(perf): a Dense edge list has ``receivers == repeat(arange(N), max_k)``,
   which makes the ``segment_sum`` in :func:`apply_prepared_blocks` (and its
@@ -355,6 +360,8 @@ class PreparedNearField(NamedTuple):
   pair_fu_scalars: jnp.ndarray
   pair_receivers: jnp.ndarray
   pair_senders: jnp.ndarray
+  ic0_factor: object = None
+  cg_data: object = None
 
 
 def apply_prepared_blocks(prepared: PreparedNearField, gen_velocity):
@@ -394,6 +401,163 @@ def apply_prepared_blocks_FU(prepared: PreparedNearField, u6):
 def prepared_diag_FU(prepared: PreparedNearField):
   """``(N, 6)`` diagonal of ``R^nf_FU`` read off the summed self blocks."""
   return jnp.diagonal(prepared.self_blocks[:, :6, :6], axis1=-2, axis2=-1)
+
+
+def _gamma(k, unit_roundoff):
+  """Rounding-error constant ``gamma_k = k u / (1 - k u)`` (Higham 2002, Ch. 3)."""
+  ku = k * unit_roundoff
+  return ku / (1.0 - ku)
+
+
+def prepared_scaled_schur_FU(prepared: PreparedNearField, zeta):
+  """Jacobi-scaled blocks of ``S~ = Z + R^nf_FU`` from prepared data.
+
+  ``Z = diag(zeta)`` per particle, with ``zeta`` a scalar or the ``(6,)``
+  rigid-body drag ``[translation x3, rotation x3]``.
+
+  Returns ``(self_scaled (N,6,6), cross_scaled (E,6,6))`` for
+  ``H = D^-1/2 S~ D^-1/2`` with ``D = diag(S~)``: the summed self block plus
+  drag, and one block per directed edge (row block = receiver).  These are
+  exactly the blocks :func:`apply_prepared_blocks_FU` applies.
+  """
+  self6 = prepared.self_blocks[:, :6, :6]
+  eye = jnp.eye(6, dtype=self6.dtype)
+  self6 = self6 + jnp.asarray(zeta, dtype=self6.dtype) * eye     # diag(zeta)
+  scale = 1.0 / jnp.sqrt(jnp.diagonal(self6, axis1=-2, axis2=-1))   # (N,6)
+  self_scaled = self6 * scale[:, :, None] * scale[:, None, :]
+  cross_scaled = (prepared.cross_blocks[:, :6, :6]
+                  * scale[prepared.receivers][:, :, None]
+                  * scale[prepared.senders][:, None, :])
+  return self_scaled, cross_scaled
+
+
+def prepared_gershgorin_FU(prepared: PreparedNearField, zeta):
+  """Certified upper bound on ``lambda_max(D^-1/2 (Z + R^nf_FU) D^-1/2)``.
+
+  Row-sum Gershgorin bound (Saad 2003, Thm 4.6) of the Jacobi-scaled operator
+  the Chebyshev-Schur preconditioner applies.  Absolute values are taken
+  AFTER the per-receiver self blocks are summed (their pair cancellations are
+  real matrix entries), and per directed edge for the cross blocks; a pair
+  present as several edges (periodic images) is therefore over-, never
+  under-counted.
+
+  Rounding: every row sum adds ``n_i = 6 (1 + deg_i)`` nonnegative terms, each
+  formed by two products and a ``1/sqrt`` per scale factor.  The computed sum
+  is inflated by ``1 + 2 gamma_{n_i + 16}`` (product and summation error
+  bounds, Higham 2002, Ch. 3 and 4; the extra 16 covers up to a few ulps of
+  GPU ``sqrt``/division),
+  which bounds the exact row sum of the stored-precision blocks.  ``deg_i``
+  counts every edge slot routed to receiver ``i`` (masked slots included),
+  which only enlarges the margin.
+  """
+  self_scaled, cross_scaled = prepared_scaled_schur_FU(prepared, zeta)
+  n = self_scaled.shape[0]
+  rows = jnp.sum(jnp.abs(self_scaled), axis=-1)                      # (N,6)
+  rows = rows + ops.segment_sum(
+      jnp.sum(jnp.abs(cross_scaled), axis=-1), prepared.receivers, n)
+  deg = ops.segment_sum(
+      jnp.ones(prepared.receivers.shape, dtype=rows.dtype),
+      prepared.receivers, n)
+  u = jnp.finfo(rows.dtype).eps / 2
+  margin = 1.0 + 2.0 * _gamma(6.0 * (1.0 + deg) + 16.0, u)            # (N,)
+  return jnp.max(rows * margin[:, None])
+
+
+def prepared_block_gershgorin_FU(prepared: PreparedNearField, zeta):
+  """Block-Gershgorin upper bound on the same ``lambda_max`` (OPTIONAL).
+
+  Feingold & Varga (1962), Thm 2, for symmetric ``H`` with ``6 x 6`` particle
+  blocks: ``lambda_max(H) <= max_p [lambda_max(H_pp) + sum_q ||H_pq||_2]``.
+  Nearly exact for isolated close pairs (rank-one squeeze cross block), but
+  can be looser than :func:`prepared_gershgorin_FU` in dense clusters, so it is
+  only ever combined with it through a minimum.
+
+  Unlike the scalar bound, the rounding margin here is NOT formal: dense
+  ``eigh``/SVD are backward stable with an unspecified modest ``p(n)``; we
+  add ``64 * 6 * u`` times the Frobenius norms involved.
+  """
+  self_scaled, cross_scaled = prepared_scaled_schur_FU(prepared, zeta)
+  n = self_scaled.shape[0]
+  lam_self = jnp.linalg.eigvalsh(self_scaled)[:, -1]
+  norm_cross = jnp.linalg.svd(cross_scaled, compute_uv=False)[:, 0]
+  fro_self = jnp.sqrt(jnp.sum(self_scaled ** 2, axis=(-2, -1)))
+  fro_cross = jnp.sqrt(jnp.sum(cross_scaled ** 2, axis=(-2, -1)))
+  u = jnp.finfo(self_scaled.dtype).eps / 2
+  slack = 64.0 * 6.0 * u * (
+      fro_self + ops.segment_sum(fro_cross, prepared.receivers, n))
+  radius = ops.segment_sum(norm_cross, prepared.receivers, n)
+  return jnp.max(lam_self + radius + slack)
+
+
+def prepared_cheb_upper_FU(prepared: PreparedNearField, zeta, *, block=False):
+  """Certified Chebyshev interval upper end: scalar, or min(scalar, block)."""
+  hi = prepared_gershgorin_FU(prepared, zeta)
+  if block:
+    hi = jnp.minimum(hi, prepared_block_gershgorin_FU(prepared, zeta))
+  return hi
+
+
+def close_pair_blocks_FU(prepared: PreparedNearField, positions, box, *,
+                         r_p, fractional=True):
+  """FU lubrication blocks of the unordered pairs closer than ``r_p``.
+
+  Rebuilds the ``6 x 6`` force/torque-velocity blocks from the packed pair
+  directions and the ten dimensional scalars ``pair_fu_scalars`` (table
+  order ``XA11, XA12, YA11, YA12, YB11, YB12, XC11, XC12, YC11, YC12``), and
+  zeroes every pair whose minimum-image distance is ``r_p`` or more. The pair
+  buffer keeps its capacity: distant and padding slots are zero, not dropped,
+  so the result has a static shape. Saddle preconditioners use this truncated
+  operator; the physical resistance never does.
+
+  Returns ``(diagonal (N,6,6), cross (P,6,6), receivers (P,), senders (P,))``.
+  ``diagonal`` is the sum of the self blocks per particle. ``cross[p]`` couples
+  the velocity of ``senders[p]`` to the force on ``receivers[p]``, and its
+  transpose the reverse; :func:`apply_close_pair_blocks_FU` applies both.
+  """
+  n = positions.shape[0]
+  i, j = prepared.pair_receivers, prepared.pair_senders
+  cart = positions @ box.T if fractional else positions
+  delta = (cart[j] - cart[i]) @ jnp.linalg.inv(box).T
+  delta = (delta - jnp.round(delta)) @ box.T
+  keep = (i != j) & (jnp.sum(delta * delta, axis=-1) < r_p * r_p)
+  s = jnp.where(keep[:, None], prepared.pair_fu_scalars, 0.)
+  xa11, xa12, ya11, ya12, yb11, yb12, xc11, xc12, yc11, yc12 = (
+      s[:, k, None, None] for k in range(10))
+
+  rhat = prepared.pair_rhat
+  x, y, z = rhat.T
+  zero = jnp.zeros_like(x)
+  eps = jnp.stack([zero, z, -y, -z, zero, x, y, -x, zero], -1)
+  eps = eps.reshape((-1, 3, 3))
+  parallel = rhat[:, :, None] * rhat[:, None, :]
+  transverse = jnp.eye(3, dtype=rhat.dtype) - parallel
+
+  def assemble(uu, uw, wu, ww):
+    return jnp.concatenate([jnp.concatenate([uu, uw], -1),
+                            jnp.concatenate([wu, ww], -1)], -2)
+
+  translation = xa11 * parallel + ya11 * transverse
+  rotation = xc11 * parallel + yc11 * transverse
+  coupling = yb11 * eps
+  self_receiver = assemble(translation, -coupling, coupling, rotation)
+  self_sender = assemble(translation, coupling, -coupling, rotation)
+  cross_coupling = yb12 * eps
+  cross = assemble(xa12 * parallel + ya12 * transverse, cross_coupling,
+                   cross_coupling, xc12 * parallel + yc12 * transverse)
+  diagonal = (ops.segment_sum(self_receiver, i, n)
+              + ops.segment_sum(self_sender, j, n))
+  return diagonal, cross, i, j
+
+
+def apply_close_pair_blocks_FU(blocks, velocity):
+  """Apply the truncated resistance of :func:`close_pair_blocks_FU`."""
+  diagonal, cross, i, j = blocks
+  n = velocity.shape[0]
+  return (jnp.einsum('nab,nb->na', diagonal, velocity)
+          + ops.segment_sum(
+              jnp.einsum('eab,eb->ea', cross, velocity[j]), i, n)
+          + ops.segment_sum(
+              jnp.einsum('eba,eb->ea', cross, velocity[i]), j, n))
 
 
 def build_nearfield_resistance(
@@ -786,6 +950,7 @@ def build_nearfield_resistance(
   apply_fn.apply_blocks = apply_prepared_blocks
   apply_fn.apply_blocks_FU = apply_prepared_blocks_FU
   apply_fn.prepared_diag_FU = prepared_diag_FU
+  apply_fn.prepared_cheb_upper_FU = prepared_cheb_upper_FU
 
   return init_fn, apply_fn
 
