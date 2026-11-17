@@ -114,7 +114,7 @@ def _saddle(cart, box_length, **kwargs):
   displacement_fn, shift_fn = space.periodic_general(
       box, fractional_coordinates=True)
   positions = jnp.asarray((np.asarray(cart) % box_length) / box_length)
-  params = dict(xi=0.8, P=12, Mgrid=32, gmres_tol=1e-10,
+  params = dict(xi=0.8, P=12, Mgrid=32, gmres_tol=1e-12,
                 gmres_restart=50, gmres_maxiter=6)
   params.update(kwargs)
   init_fn, solve_fn = sad.build_saddle_solve(

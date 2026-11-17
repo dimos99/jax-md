@@ -1096,9 +1096,10 @@ preconditioner on the right (`sd_krylov.py`, `sd_fgmres.py`). Important knobs:
   iterations (the same budget as the original FSD code). The cycle loop exits
   as soon as the residual meets the target and the Krylov memory depends only
   on `restart`, so the cap costs nothing on solves that converge.
-- `gmres_solve_method`: `'batched'` (default) completes every restart cycle
-  and so usually lands far below `gmres_tol`; `'incremental'` leaves a cycle
-  at the requested tolerance. Keep `'batched'` for the RFD solves.
+- `gmres_solve_method`: `'incremental'` (default) leaves a cycle at the
+  requested tolerance, so the cost follows `gmres_tol`; `'batched'` completes
+  every restart cycle and so usually lands far below it. The RFD solves keep
+  `'batched'` (`rfd_gmres_solve_method`).
 - `preconditioner`: default `'cheb'`; see
   [`PRECONDITIONERS.md`](PRECONDITIONERS.md) for the other choices.
 - `cheb_degree`, `cheb_bound`: default Chebyshev Schur controls. The

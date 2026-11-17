@@ -531,7 +531,7 @@ def build_saddle_solve(
     gmres_tol: float = 1e-3,
     gmres_restart: int = 50,
     gmres_maxiter: int = 20,
-    gmres_solve_method: str = 'batched',
+    gmres_solve_method: str = 'incremental',
     r_lub: Optional[float] = None,
     r_p: Optional[float] = None,
     min_gap: Optional[float] = None,
@@ -569,24 +569,26 @@ def build_saddle_solve(
       budget.  The cycle loop exits as soon as the residual meets the target
       and the Krylov memory depends only on ``restart`` (two ``17N x restart``
       bases), so a larger ``maxiter`` costs nothing on solves that converge.
-    gmres_solve_method: when a restart cycle may stop, ``'batched'``
-      (default) or ``'incremental'``.  The names are those of jax's two GMRES
+    gmres_solve_method: when a restart cycle may stop, ``'incremental'``
+      (default) or ``'batched'``.  The names are those of jax's two GMRES
       variants, whose stopping behaviour they reproduce; the arithmetic is the
       same Givens-rotation least squares in both.
 
+      * ``'incremental'`` leaves the cycle once the residual estimate reaches
+        half the target, then verifies the explicit residual.  It delivers
+        the requested tolerance and no more, so the cost follows
+        ``gmres_tol``.
       * ``'batched'`` completes every cycle of ``restart`` steps (it stops
         early only on Arnoldi breakdown).  A solve that converges within one
         cycle therefore lands far below ``gmres_tol``, at the price of the
         full ``restart`` matvecs.
-      * ``'incremental'`` leaves the cycle once the residual estimate reaches
-        half the target, then verifies the explicit residual.  It delivers
-        the requested tolerance and no more.
 
-      ``'batched'`` is the default: results computed at the default
-      tolerance owe part of their accuracy to that overshoot, and the
-      warm-started RFD solves rely on it; see
-      :func:`~jax_md.hydro.sd_brownian.rfd_drift`.  With ``'incremental'``,
-      choose ``gmres_tol`` from the convergence of the observable.
+      With ``'incremental'``, choose ``gmres_tol`` from the convergence of
+      the observable.  On dense configurations with near-contact pairs the
+      default ``1e-3`` leaves errors of about 1% in the velocities and 5-10%
+      in the implicit thermal drift; ``1e-5`` brings the velocity error
+      below 1e-4 and the drift error to its float32 floor.  The RFD displaced solves keep ``'batched'``; see
+      :func:`~jax_md.hydro.sd_brownian.rfd_drift`.
     r_lub: near-field cutoff (default ``4a``).
     r_p: near-field truncation for IC(0) and inner-CG Schur approximations
       (default ``2.1a``).

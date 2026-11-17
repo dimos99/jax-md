@@ -245,9 +245,10 @@ On contact-rich configurations a residual just below the default `1e-3` can
 leave velocity errors of tens of per cent. Choose `gmres_tol` from the
 convergence of the observables that matter.
 
-**Stopping inside a restart cycle.** `gmres_solve_method='batched'` (default)
-completes every restart cycle and so usually lands far below `gmres_tol`;
-`'incremental'` leaves the cycle once the residual estimate meets the target.
+**Stopping inside a restart cycle.** `gmres_solve_method='incremental'`
+(default) leaves the cycle once the residual estimate meets the target;
+`'batched'` completes every restart cycle and so usually lands far below
+`gmres_tol`.
 The reference FSD code stops on a left-preconditioned residual, so equal
 nominal tolerances do not imply equal accuracy.
 
@@ -296,7 +297,6 @@ Pass these options to `build_saddle_solve` or `build_sd_brownian_step`:
 
 ```python
 preconditioner='cg',
-gmres_solve_method='incremental',
 inner_cg_tol=1e-3,
 inner_cg_maxiter=300,   # default 10 * (6 N)
 gmres_tol=1e-5,
@@ -304,9 +304,9 @@ gmres_restart=50,
 gmres_maxiter=20,
 ```
 
-With `gmres_solve_method='batched'` every restart cycle runs all
-`gmres_restart` steps, each with its own inner solve; `'incremental'` stops at
-the requested tolerance and is the cheaper choice for `cg`.
+Keep the default `gmres_solve_method='incremental'` with `cg`: under
+`'batched'` every restart cycle runs all `gmres_restart` steps, each with its
+own inner solve.
 
 ### Diagnostics
 

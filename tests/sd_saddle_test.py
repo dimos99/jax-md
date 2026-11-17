@@ -224,7 +224,7 @@ def test_default_preconditioner_is_cheb():
       lambda shape, L: rng.uniform(-0.15, 0.15, shape) / L)
   assert 2.0 < r_min < 2.3
   _init, solve = sad.build_saddle_solve(
-      space_fns, 1.0, 1.0, xi=1.0, P=12, Mgrid=24,
+      space_fns, 1.0, 1.0, xi=1.0, P=12, Mgrid=24, gmres_tol=1e-8,
       gmres_restart=40, gmres_maxiter=2)
   st = _init(pos)
   f = jax.random.normal(jax.random.PRNGKey(7), (8, 3))
