@@ -45,8 +45,12 @@ in a vectorized fashion. To do this we provide three functions: `map_product`,
     `[n, neighbors, spatial_dim]`.
 """
 
+import dataclasses as _dataclasses
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Callable, Union, Tuple, Any, Optional, Dict
+
+import numpy as onp
 
 from jax.core import ShapedArray
 
@@ -55,6 +59,7 @@ from jax import vmap
 from jax import custom_jvp
 
 import jax
+from jax import lax
 
 import jax.numpy as jnp
 
@@ -513,6 +518,255 @@ def _compute_gammas(schedule: ShearSchedule,
   return g
 # --------------------------------------
 
+def shear_remap_fractional_positions(R: Array,
+                                     m_xy,
+                                     m_xz=0,
+                                     m_yz=0,
+                                     dim: Optional[int] = None) -> Array:
+  """Lees-Edwards remap of fractional positions after the tilt flips.
+
+  When the reduced shear strain of `shearing(..., remap=True)` jumps by the
+  integers `(m_xy, m_xz, m_yz)` (from +1/2 to -1/2 for `m_xy = 1`), the same
+  real positions have fractional coordinates `x -> x + m_xy y + (m_xz + m_xy
+  m_yz) z`, `y -> y + m_yz z`, wrapped into `[0, 1)`. This is the unimodular
+  change of basis applied by the shear integrators in `simulate`; drivers that
+  update a neighbour list before calling `apply_fn` must apply the same map.
+
+  Args:
+    R: Fractional positions, shape `[n, dim]`.
+    m_xy, m_xz, m_yz: Integer changes of the flip counts (scalars).
+    dim: Spatial dimension; defaults to `R.shape[-1]`. In 2D only `m_xy` is used.
+
+  Returns:
+    Remapped fractional positions; `R` unchanged when all counts are zero.
+  """
+  if dim is None:
+    dim = R.shape[-1]
+  if dim >= 3:
+    mxy = jnp.asarray(m_xy, R.dtype)
+    mxz = jnp.asarray(m_xz, R.dtype)
+    myz = jnp.asarray(m_yz, R.dtype)
+
+    def _apply_3d_remap(Rin):
+      add_x = mxy * Rin[:, 1] + (mxz + mxy * myz) * Rin[:, 2]
+      add_y = myz * Rin[:, 2]
+      Rout = Rin.at[:, 0].add(add_x).at[:, 1].add(add_y)
+      return jnp.mod(Rout, 1.0)
+
+    any_flip = (jnp.not_equal(m_xy, 0) |
+                jnp.not_equal(m_xz, 0) |
+                jnp.not_equal(m_yz, 0))
+    return lax.cond(any_flip, _apply_3d_remap, lambda Rin: Rin, R)
+
+  mxy = jnp.asarray(m_xy, R.dtype)
+
+  def _apply_2d_remap(Rin):
+    Rout = Rin.at[:, 0].add(mxy * Rin[:, 1])
+    return jnp.mod(Rout, 1.0)
+
+  any_flip = jnp.not_equal(m_xy, 0)
+  return lax.cond(any_flip, _apply_2d_remap, lambda Rin: Rin, R)
+
+
+# Exact (step-indexed) Lees-Edwards strain schedule
+# --------------------------------------
+# Largest denominator of the strain per step. The reduced tilt r = n / q < 1/2
+# must stay at least a few float32 ulps below 1/2 after the box product
+# r * L / L, or `partition.neighbor_list` (which recomputes the flip count as
+# floor(H[0, 1] / L + 1/2)) sees a spurious flip; q >= 2**23 fails that.
+MAX_STRAIN_DENOMINATOR = 2**22
+_INT32_MAX = 2**31 - 1
+_TIE_TILT = onp.nextafter(onp.float32(-0.5), onp.float32(0.0))
+
+
+def _exact_fraction(value, name: str) -> Fraction:
+  """Exact rational value of a decimal input (`1e-4` is exactly 1/10000)."""
+  if isinstance(value, Fraction):
+    return value
+  if isinstance(value, bool):
+    raise TypeError(f'{name} must be a number or a decimal string.')
+  if isinstance(value, (int, onp.integer)):
+    return Fraction(int(value))
+  if isinstance(value, str):
+    return Fraction(value.strip())
+  if isinstance(value, (float, onp.floating)):
+    # repr is the shortest decimal that round-trips, i.e. what the user typed.
+    return Fraction(repr(float(value)))
+  raise TypeError(f'{name} must be a number, a decimal string or a Fraction; '
+                  f'got {type(value).__name__}.')
+
+
+@dataclass(frozen=True)
+class IntegerShearSchedule:
+  """Exact Lees-Edwards flip count and reduced tilt for steady simple shear.
+
+  The xy strain after global step `k` is `gamma_k = k p / q`, where `p / q` is
+  the strain per step `rate * dt` as a reduced fraction. With integer
+  arithmetic on the step counter,
+
+    m_k = floor(gamma_k + 1/2) = (2 p k + q) // (2 q)   (flip count),
+    n_k = p k - q m_k  in [-q/2, q/2),
+    r_k = float32(n_k) / float32(q)  (reduced tilt, correctly rounded),
+
+  so `gamma_k = m_k + r_k` with `r_k` in `[-1/2, 1/2)`. Every consumer that
+  calls this schedule gets the same `m_k` (bitwise, in any compiled context),
+  so the box flip and the position remap cannot disagree, which they can when
+  each computes `floor(rate * t + 1/2)` from a float32 time. The flip happens
+  when `gamma` reaches `j + 1/2`; at that exact tie `r_k = -1/2` is replaced by
+  the next float32 towards zero, `-0.49999997`, so `r_k` stays strictly inside
+  `(-1/2, 1/2)`. Only the xy plane is sheared (`xz`, `yz` stay zero).
+
+  Call the schedule with the integrator's local step counter `state.step`:
+  `m, r = schedule(step)` evaluates global step `k = step0 + step`. A restarted
+  run is given `step0 = ` the global step stored in its checkpoint, so it
+  continues the same integer sequence.
+
+  Attributes:
+    rate: Shear rate (exact rational; for a = kT = D0 = 1 this is Pe).
+    dt: Time step (exact rational).
+    p, q: Strain per step `rate * dt = p / q` in lowest terms.
+    step0: Global step of local step 0.
+    max_step: Largest global step for which the int32 arithmetic is exact
+      (`2 |p| k + q < 2**31`). Beyond it the schedule returns `r = nan`.
+  """
+  rate: Fraction
+  dt: Fraction
+  p: int
+  q: int
+  step0: int
+  max_step: int
+
+  @property
+  def strain_per_step(self) -> Fraction:
+    return Fraction(self.p, self.q)
+
+  @property
+  def strain_rate(self) -> float:
+    """The shear rate as a Python float (use `float32` on device)."""
+    return float(self.rate)
+
+  def global_step(self, step) -> int:
+    """Global step `step0 + step` (host-side, Python int)."""
+    return self.step0 + int(step)
+
+  def strain(self, step) -> float:
+    """Exact unreduced strain at local `step` (host-side float64, for output)."""
+    return float(Fraction(self.p * self.global_step(step), self.q))
+
+  def time(self, step) -> float:
+    """Exact time `global_step * dt` (host-side float64, for output)."""
+    return float(self.global_step(step) * self.dt)
+
+  def restart(self, step0: int, max_step: Optional[int] = None
+              ) -> 'IntegerShearSchedule':
+    """The same schedule with local step 0 at global step `step0`."""
+    return integer_shear_schedule(self.rate, self.dt, step0=step0,
+                                  max_step=max_step)
+
+  def __call__(self, step) -> Tuple[Array, Array]:
+    """Flip count `m` (int32) and reduced tilt `r` (float32) at local `step`.
+
+    Works eagerly and under `jit`/`scan`/`fori_loop`; `step` may be traced.
+    """
+    k = jnp.asarray(step).astype(jnp.int32) + jnp.int32(self.step0)
+    p = jnp.int32(self.p)
+    q = jnp.int32(self.q)
+    m = (jnp.int32(2) * p * k + q) // (jnp.int32(2) * q)
+    n = p * k - q * m
+    # Correctly rounded n / q in every context. Under jit XLA rewrites a
+    # division by a *constant* into a multiplication by its rounded reciprocal
+    # (up to 1.5 ulp, and different from the eager result); the barrier hides
+    # the constant so a true IEEE division is always emitted.
+    q_float = lax.optimization_barrier(jnp.float32(self.q))
+    r = n.astype(jnp.float32) / q_float
+    if self.q % 2 == 0:
+      r = jnp.where(n == jnp.int32(-(self.q // 2)), jnp.float32(_TIE_TILT), r)
+    r = jnp.where(k > jnp.int32(self.max_step), jnp.float32(jnp.nan), r)
+    return m, r
+
+  def shear_kwargs(self, step, dim: int = 3) -> Dict[str, Array]:
+    """Box keyword arguments of `shearing` at local `step` (reduced tilt).
+
+    `box_of(**schedule.shear_kwargs(step))` is the integrators' box at that
+    step; never use `box_of(t=...)` with this schedule.
+    """
+    _, r = self(step)
+    if dim >= 3:
+      zero = jnp.zeros((), jnp.float32)
+      return {'gamma_xy': r, 'gamma_xz': zero, 'gamma_yz': zero}
+    return {'gamma': r}
+
+  def flip(self, step) -> Array:
+    """Change of the flip count from local `step` to `step + 1` (int32)."""
+    step = jnp.asarray(step).astype(jnp.int32)
+    return self(step + jnp.int32(1))[0] - self(step)[0]
+
+  def remap(self, R: Array, step) -> Array:
+    """Fractional positions `R` at local `step` re-expressed after the flip
+    (if any) to `step + 1`: what the integrator's `apply_fn` does to its
+    positions before moving them. Use it before a neighbour-list update."""
+    return shear_remap_fractional_positions(R, self.flip(step), 0, 0)
+
+  def as_shear_vector_schedule(self) -> Callable[[Array], Tuple[Array, ...]]:
+    """Float `t -> (rate t, 0, 0)` for Ewald-parameter estimators only.
+
+    `estimate_rpy_params(..., shear_remap=True)` never evaluates it (it bounds
+    the reduced strain by 1/2); it must not drive a box or a remap.
+    """
+    rate = float(self.rate)
+    return lambda t: (rate * t, 0.0 * t, 0.0 * t)
+
+
+def integer_shear_schedule(rate, dt, step0: int = 0,
+                           max_step: Optional[int] = None
+                           ) -> IntegerShearSchedule:
+  """Build an exact, step-indexed Lees-Edwards schedule for simple shear.
+
+  Args:
+    rate: Shear rate `gdot` (strain per unit time). Pass the decimal the user
+      chose, as a number or a string (`'0.25'`, `5`, `'1e-4'`); floats are
+      read through their shortest repr, so `1e-4` is exactly 1/10000.
+    dt: Time step, same conventions.
+    step0: Global step at which this (possibly restarted) run starts.
+    max_step: Largest global step the run will reach. Checked against the
+      int32 limit `2 |p| max_step + q < 2**31`; give it so that a run that is
+      too long fails here rather than at step `schedule.max_step`.
+
+  Returns:
+    An `IntegerShearSchedule`; `schedule(step) -> (m_xy, r_xy)`.
+
+  Raises:
+    ValueError: if `rate * dt` has a denominator of `2**22` or more, or the run
+      would overflow int32.
+  """
+  rate_f = _exact_fraction(rate, 'rate')
+  dt_f = _exact_fraction(dt, 'dt')
+  if dt_f <= 0:
+    raise ValueError('integer_shear_schedule: dt must be positive.')
+  step0 = int(step0)
+  if step0 < 0:
+    raise ValueError('integer_shear_schedule: step0 must be non-negative.')
+  per_step = rate_f * dt_f
+  p, q = per_step.numerator, per_step.denominator
+  if q >= MAX_STRAIN_DENOMINATOR:
+    raise ValueError(
+        f'integer_shear_schedule: the strain per step rate*dt = {p}/{q} has a '
+        f'denominator >= 2**22. Pass rate and dt as short decimals (e.g. '
+        f'"0.25", "1e-4"), not float32 values.')
+  limit = (_INT32_MAX - q) // (2 * abs(p)) if p != 0 else _INT32_MAX
+  limit = min(limit, _INT32_MAX)
+  if max_step is not None and int(max_step) > limit:
+    raise ValueError(
+        f'integer_shear_schedule: max_step = {int(max_step)} exceeds the int32 '
+        f'limit {limit} for rate*dt = {p}/{q} (2|p|k + q < 2**31).')
+  if step0 > limit:
+    raise ValueError(
+        f'integer_shear_schedule: step0 = {step0} exceeds the int32 limit '
+        f'{limit}.')
+  return IntegerShearSchedule(rate=rate_f, dt=dt_f, p=p, q=q, step0=step0,
+                              max_step=limit)
+
+
 def shearing(box: Box,
              shear_schedule: Optional[Union[Callable[[Array], Array], dict]] = None,
              fractional_coordinates: bool = True,
@@ -542,6 +796,13 @@ def shearing(box: Box,
   Examples:
     shearing(box, shear_schedule=lambda t: rate * t)              # simple xy
     shearing(box, shear_schedule={'xy': f_xy, 'xz': f_xz})        # multi-plane
+
+  For long steady-shear runs in float32 use `integer_shear_schedule` instead
+  of a float schedule: build the space with `shear_schedule=None`, pass the
+  schedule to the integrator (`strain_schedule=`), and get boxes from
+  `box_of(**schedule.shear_kwargs(step))`, never from `box_of(t=...)`.
+  Different compiled code paths can round `rate * t` differently, and near a
+  half-integer strain they then disagree on whether the reduced box flipped.
   """
 
   base = _canonical_box_matrix(box)

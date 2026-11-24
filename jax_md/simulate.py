@@ -1218,30 +1218,76 @@ def _reduce_shear_strain(gamma_xy, gamma_xz, gamma_yz, dim):
 
 def _apply_fractional_shear_remap(R, m_xy, m_xz, m_yz, dim):
   """Apply the unimodular fractional-coordinate remap for shearing(..., remap=True)."""
+  return space.shear_remap_fractional_positions(R, m_xy, m_xz, m_yz, dim=dim)
+
+
+# Exact Lees-Edwards bookkeeping from a step-indexed schedule.
+# -----------------------------------------------------------------------------
+# All shear integrators take an optional `strain_schedule`
+# (`space.integer_shear_schedule`). With it, the flip count, the remap and the
+# reduced tilt of every step come from integer arithmetic on the step counter,
+# through the helpers below, and never from a float time.
+
+
+def _check_strain_schedule(strain_schedule, *, dt, remap: bool, name: str,
+                           float_schedule=None):
+  """Validate the `strain_schedule` argument of a shear integrator."""
+  if strain_schedule is None:
+    return
+  if not isinstance(strain_schedule, space.IntegerShearSchedule):
+    raise TypeError(
+        f"{name}: strain_schedule must come from space.integer_shear_schedule; "
+        f"got {type(strain_schedule).__name__}.")
+  if float_schedule is not None:
+    raise ValueError(
+        f"{name}: pass either strain_schedule or a float shear schedule, not "
+        f"both.")
+  if not remap:
+    raise ValueError(f"{name}: strain_schedule requires remap=True.")
+  dt_float = float(dt)
+  dt_exact = float(strain_schedule.dt)
+  if abs(dt_float - dt_exact) > 1e-6 * abs(dt_exact):
+    raise ValueError(
+        f"{name}: dt = {dt_float!r} differs from the strain_schedule's dt = "
+        f"{strain_schedule.dt}.")
+
+
+def _schedule_reduced_shear(strain_schedule, step):
+  """Reduced tilts `(xy, xz, yz)` (float32) and xy flip count at local `step`."""
+  m_xy, r_xy = strain_schedule(step)
+  zero = f32(0.0)
+  return r_xy, zero, zero, m_xy
+
+
+def _schedule_shear_step(integrator_position, strain_schedule, prev_step, *,
+                         fractional_coordinates: bool):
+  """Remap positions over `prev_step -> prev_step + 1`; reduced tilts after it.
+
+  The single implementation used by every shear integrator (and by drivers
+  through `strain_schedule.remap`), so integrator and driver agree bitwise.
+  """
+  prev_step = jnp.asarray(prev_step).astype(jnp.int32)
+  if fractional_coordinates:
+    integrator_position = strain_schedule.remap(integrator_position, prev_step)
+  curr_xy, curr_xz, curr_yz, _ = _schedule_reduced_shear(
+      strain_schedule, prev_step + jnp.int32(1))
+  return integrator_position, curr_xy, curr_xz, curr_yz
+
+
+def _schedule_velocity_gradient(box, strain_rate, dim):
+  """Exact ambient velocity gradient `L = dH/dt . H^{-1}` of steady xy shear.
+
+  With `H[0, 1] = base + gamma H[1, 1]` and only gamma_xy changing,
+  `dH/dt = gdot H[1, 1] e_x e_y^T`, so `L[0, 1] = gdot` and, for a base box
+  with a yz tilt, `L[0, 2] = -gdot H[1, 2] / H[2, 2]`; all other entries are
+  zero. No finite difference of the strain is taken.
+  """
+  box = jnp.asarray(box)
+  rate = jnp.asarray(strain_rate, dtype=box.dtype)
+  L = jnp.zeros((dim, dim), dtype=box.dtype).at[0, 1].set(rate)
   if dim >= 3:
-    mxy = jnp.asarray(m_xy, R.dtype)
-    mxz = jnp.asarray(m_xz, R.dtype)
-    myz = jnp.asarray(m_yz, R.dtype)
-
-    def _apply_3d_remap(Rin):
-      add_x = mxy * Rin[:, 1] + (mxz + mxy * myz) * Rin[:, 2]
-      add_y = myz * Rin[:, 2]
-      Rout = Rin.at[:, 0].add(add_x).at[:, 1].add(add_y)
-      return jnp.mod(Rout, 1.0)
-
-    any_flip = (jnp.not_equal(m_xy, 0) |
-                jnp.not_equal(m_xz, 0) |
-                jnp.not_equal(m_yz, 0))
-    return lax.cond(any_flip, _apply_3d_remap, lambda Rin: Rin, R)
-
-  mxy = jnp.asarray(m_xy, R.dtype)
-
-  def _apply_2d_remap(Rin):
-    Rout = Rin.at[:, 0].add(mxy * Rin[:, 1])
-    return jnp.mod(Rout, 1.0)
-
-  any_flip = jnp.not_equal(m_xy, 0)
-  return lax.cond(any_flip, _apply_2d_remap, lambda Rin: Rin, R)
+    L = L.at[0, 2].set(-rate * box[1, 2] / box[2, 2])
+  return L
 
 
 @dataclasses.dataclass
@@ -1341,12 +1387,14 @@ class ShearedBrownianState:
     time: The current simulation time (float).
     rng: The current state of the random number generator.
     force: Deterministic force on each particle; shape `[n, spatial_dimension]`.
+    step: Integer step counter (int32), the local step of a `strain_schedule`.
   """
   position: Array
   mobility: Array
   rng: Array
   time: float
   force: Array
+  step: Array = 0
 
 
 def brownian_with_shear(energy_or_force: Callable[..., Array],
@@ -1354,10 +1402,12 @@ def brownian_with_shear(energy_or_force: Callable[..., Array],
                         dt: float,
                         kT: float,
                         mobility,
-                        shear_schedule: Union[Callable[[Array], Array], Dict[str, Callable[[Array], Array]], None],
+                        shear_schedule: Union[Callable[[Array], Array], Dict[str, Callable[[Array], Array]], None] = None,
                         t0: float = 0.0,
                         fractional_coordinates: bool = True,
-                        remap = True) -> Simulator:
+                        remap = True,
+                        strain_schedule: Optional[space.IntegerShearSchedule] = None
+                        ) -> Simulator:
   """Overdamped Langevin (Brownian) dynamics under simple shear with PBCs.
 
   This integrator advances positions using Euler-Maruyama in the presence of a
@@ -1406,6 +1456,11 @@ def brownian_with_shear(energy_or_force: Callable[..., Array],
     remap: If True, apply a nearest-integer remap so that `gamma` is kept in
       `[-0.5, 0.5)` and, when using fractional positions, apply the exact
       unimodular change-of-basis to keep coordinates inside the base cell.
+    strain_schedule: Optional exact schedule from
+      `space.integer_shear_schedule(rate, dt, step0=k0)`, used instead of
+      `shear_schedule` (which must then be None). The flip count, remap and
+      reduced strain of each step then come from integer arithmetic on the
+      global step `k0 + state.step`; `state.time` is only for logging.
 
   Returns:
     A pair `(init_fn, apply_fn)`:
@@ -1445,6 +1500,9 @@ def brownian_with_shear(energy_or_force: Callable[..., Array],
   _dt = f32(dt)
   t0 = f32(t0)
 
+  _check_strain_schedule(strain_schedule, dt=dt, remap=remap,
+                         name='brownian_with_shear',
+                         float_schedule=shear_schedule)
   sf_xy, sf_xz, sf_yz = _normalize_shear_schedule(shear_schedule)
   shear_at = _make_shear_at(sf_xy, sf_xz, sf_yz)
 
@@ -1458,7 +1516,10 @@ def brownian_with_shear(energy_or_force: Callable[..., Array],
     time0 = jnp.array(t0, dtype=R.dtype)
     gamma_xy, gamma_xz, gamma_yz = shear_at(time0, dim)
       
-    if remap:
+    if strain_schedule is not None:
+      curr_xy, curr_xz, curr_yz, _ = _schedule_reduced_shear(
+          strain_schedule, jnp.int32(0))
+    elif remap:
       curr_xy, curr_xz, curr_yz, _, _, _ = _reduce_shear_strain(
           gamma_xy, gamma_xz, gamma_yz, dim)
     else:
@@ -1473,7 +1534,8 @@ def brownian_with_shear(energy_or_force: Callable[..., Array],
     F0 = force_fn(R, **init_kwargs)
 
     state = ShearedBrownianState(position=R, mobility=mu, rng=key,  #type: ignore
-                                 time=t0, force=F0) #type: ignore
+                                 time=t0, force=F0, #type: ignore
+                                 step=jnp.array(0, dtype=jnp.int32))
     
     # Reshape μ for broadcasting with positions (e.g., [n] -> [n,1]).
     state = canonicalize_mobility(state)
@@ -1484,10 +1546,15 @@ def brownian_with_shear(energy_or_force: Callable[..., Array],
     # Allow temperature to be overridden at step time.
     _kT = kwargs.get('kT', kT)
 
-    R, mu, key, time, _ = dataclasses.astuple(state)
+    R, mu, key, time = state.position, state.mobility, state.rng, state.time
+    prev_step = jnp.asarray(state.step, dtype=jnp.int32)
     dim = R.shape[1]
 
-    if remap:
+    if strain_schedule is not None:
+      R, curr_xy, curr_xz, curr_yz = _schedule_shear_step(
+          R, strain_schedule, prev_step,
+          fractional_coordinates=fractional_coordinates)
+    elif remap:
       # --- Shear handling: compute reduced gamma and optional integer remap ---
       # Unwrapped shears at start/end of the step
       prev_xy, prev_xz, prev_yz = shear_at(time, dim)
@@ -1531,7 +1598,8 @@ def brownian_with_shear(energy_or_force: Callable[..., Array],
     R  = shift(R, dR, **kwargs)
     # Package updated state, canonicalize mobility broadcasting, and return.
     new_state = ShearedBrownianState(position=R, mobility=mu, rng=key, #type: ignore
-                                     time=time + _dt, force=F) #type: ignore
+                                     time=time + _dt, force=F, #type: ignore
+                                     step=prev_step + jnp.int32(1))
     new_state = canonicalize_mobility(new_state)
     return new_state
   
@@ -1687,7 +1755,12 @@ def _current_box_from_reduced_shear(
   return box_of(gamma=gamma_xy)
 
 
-def _init_reduced_shear(sf_xy, sf_xz, sf_yz, t0, dim: int, remap: bool):
+def _init_reduced_shear(sf_xy, sf_xz, sf_yz, t0, dim: int, remap: bool,
+                        strain_schedule=None):
+  if strain_schedule is not None:
+    curr_xy, curr_xz, curr_yz, _ = _schedule_reduced_shear(
+        strain_schedule, jnp.int32(0))
+    return curr_xy, curr_xz, curr_yz
   curr_xy = f32(sf_xy(t0))
   if dim >= 3:
     curr_xz = f32(sf_xz(t0))
@@ -1711,7 +1784,13 @@ def _step_reduced_shear_and_remap(
     dim: int,
     remap: bool,
     fractional_coordinates: bool,
+    strain_schedule=None,
+    prev_step=None,
 ) -> Tuple[Array, Array, Array, Array]:
+  if strain_schedule is not None:
+    return _schedule_shear_step(
+        integrator_position, strain_schedule, prev_step,
+        fractional_coordinates=fractional_coordinates)
   if remap:
     prev_xy = f32(sf_xy(time_prev))
     curr_xy = f32(sf_xy(time_next))
@@ -1873,7 +1952,7 @@ def rpy_with_shear(space_fns: Tuple[Callable, ...],
                    delta_cut: Optional[float] = None,
                    xi: float,
                    eta: float,
-                   shear_vector_schedule: Optional[Callable[[Array], Sequence[Array]]],
+                   shear_vector_schedule: Optional[Callable[[Array], Sequence[Array]]] = None,
                    t0: float = 0.0,
                    fractional_coordinates: bool = True,
                    remap: bool = True,
@@ -1894,7 +1973,9 @@ def rpy_with_shear(space_fns: Tuple[Callable, ...],
                    box_jump_threshold: Optional[float] = None,
                    real_space_mode: str = 'auto',
                    mr_iters: int = 10,
-                   real_space_first: bool = True) -> Simulator:
+                   real_space_first: bool = True,
+                   strain_schedule: Optional[space.IntegerShearSchedule] = None
+                   ) -> Simulator:
   """Spectral-Ewald RPY dynamics with the shearing box utilities.
 
   Stress diagnostics are not accumulated inside the integrator; derive a stress
@@ -1905,6 +1986,13 @@ def rpy_with_shear(space_fns: Tuple[Callable, ...],
   Discretely polydisperse UF dynamics follows :func:`rpy`: pass a table of
   radii as ``a`` and per-particle ``radii=`` or ``species=`` to the returned
   initializer.
+
+  Exact strain: pass `strain_schedule=space.integer_shear_schedule(rate, dt,
+  step0=k0)` instead of `shear_vector_schedule` (which must then be None).
+  The flip count, remap and reduced tilt of step `state.step` then come from
+  integer arithmetic on the global step `k0 + state.step`, independent of
+  float32 rounding of the time; `state.time` is only for logging. Without it
+  the float schedule is used as before.
   """
   if len(space_fns) < 3:
     raise ValueError(
@@ -1920,6 +2008,9 @@ def rpy_with_shear(space_fns: Tuple[Callable, ...],
   box = box_of(t=t0)
   dim = box.shape[0]
 
+  _check_strain_schedule(strain_schedule, dt=dt, remap=remap,
+                         name='rpy_with_shear',
+                         float_schedule=shear_vector_schedule)
   sf_xy, sf_xz, sf_yz = _normalize_rpy_shear_vector_schedule(shear_vector_schedule)
 
   rpy_init, apply_with_brownian = _build_rpy_operator_with_brownian(
@@ -1955,7 +2046,7 @@ def rpy_with_shear(space_fns: Tuple[Callable, ...],
     species = shear_kwargs.pop('species', None)
 
     curr_xy, curr_xz, curr_yz = _init_reduced_shear(
-        sf_xy, sf_xz, sf_yz, t0, dim, remap)
+        sf_xy, sf_xz, sf_yz, t0, dim, remap, strain_schedule)
     shear_kwargs.update(_shear_kwargs_from_dim(dim, curr_xy, curr_xz, curr_yz))
 
     rpy_state = rpy_init(
@@ -2003,6 +2094,8 @@ def rpy_with_shear(space_fns: Tuple[Callable, ...],
         dim=dim,
         remap=remap,
         fractional_coordinates=fractional_coordinates,
+        strain_schedule=strain_schedule,
+        prev_step=prev_step,
     )
 
     step_kwargs.update(_shear_kwargs_from_dim(dim, curr_xy, curr_xz, curr_yz))
@@ -2401,7 +2494,7 @@ def constrained_rpy_with_shear(
     *,
     a: float,
     eta: float,
-    shear_vector_schedule: Optional[Callable[[Array], Sequence[Array]]],
+    shear_vector_schedule: Optional[Callable[[Array], Sequence[Array]]] = None,
     xi: Optional[float] = None,
     tol: Optional[float] = 1e-3,
     n_particles: Optional[int] = None,
@@ -2434,7 +2527,8 @@ def constrained_rpy_with_shear(
     lanczos_tol: float = 1e-3,
     solve_tol: float = 1e-3,
     solve_maxiter: int = 50,
-    return_residual: bool = False) -> Simulator:
+    return_residual: bool = False,
+    strain_schedule: Optional[space.IntegerShearSchedule] = None) -> Simulator:
   """Stresslet-constrained RPY Brownian dynamics with the shearing utilities.
 
   Couples the Fiore & Swan (2018) constrained midpoint SDAE stepper to the
@@ -2460,6 +2554,9 @@ def constrained_rpy_with_shear(
   `hydro.stresslet_to_couplet`); derive the inter-particle stress externally
   with `rheo.make_pairwise_stress_fn`.
 
+  Exact strain: pass `strain_schedule=space.integer_shear_schedule(rate, dt,
+  step0=k0)` instead of `shear_vector_schedule`; see `rpy_with_shear`.
+
   Returns `(init_fn, apply_fn)`; `apply_fn(state)` advances one step.
   Neighbor-list overflow is observable at
   `state.brownian_state.rpy_state.real.neighbors.did_buffer_overflow`.
@@ -2477,8 +2574,15 @@ def constrained_rpy_with_shear(
   box = box_of(t=t0)
   dim = box.shape[0]
 
+  _check_strain_schedule(strain_schedule, dt=dt, remap=remap,
+                         name='constrained_rpy_with_shear',
+                         float_schedule=shear_vector_schedule)
   sf_xy, sf_xz, sf_yz = _normalize_rpy_shear_vector_schedule(
       shear_vector_schedule)
+  if strain_schedule is not None:
+    # Only sizes the Ewald parameters: with remap=True the estimator bounds
+    # the reduced strain by 1/2 and never evaluates the schedule.
+    shear_vector_schedule = strain_schedule.as_shear_vector_schedule()
 
   xi, rcut, P, Mgrid, theta, lattice_extent = _resolve_constrained_ewald_params(
       space_fns=space_fns, a=a, t0=float(t0), xi=xi, rcut=rcut, P=P,
@@ -2503,7 +2607,7 @@ def constrained_rpy_with_shear(
   def init_fn(key, R, **kwargs):
     shear_kwargs = dict(kwargs)
     curr_xy, curr_xz, curr_yz = _init_reduced_shear(
-        sf_xy, sf_xz, sf_yz, t0, dim, remap)
+        sf_xy, sf_xz, sf_yz, t0, dim, remap, strain_schedule)
     shear_kwargs.update(_shear_kwargs_from_dim(dim, curr_xy, curr_xz, curr_yz))
 
     inner = brownian_init_fn(jnp.asarray(R), key, **shear_kwargs)
@@ -2531,6 +2635,8 @@ def constrained_rpy_with_shear(
         dim=dim,
         remap=remap,
         fractional_coordinates=fractional_coordinates,
+        strain_schedule=strain_schedule,
+        prev_step=prev_step,
     )
     inner = dataclasses.replace(inner, positions=remapped)
     step_kwargs.update(_shear_kwargs_from_dim(dim, curr_xy, curr_xz, curr_yz))
@@ -2771,7 +2877,7 @@ def sd_with_shear(
     *,
     a: float,
     eta: float,
-    shear_vector_schedule: Optional[Callable[[Array], Sequence[Array]]],
+    shear_vector_schedule: Optional[Callable[[Array], Sequence[Array]]] = None,
     xi: Optional[float] = None,
     tol: Optional[float] = 1e-3,
     n_particles: Optional[int] = None,
@@ -2788,6 +2894,7 @@ def sd_with_shear(
     theta: Optional[float] = None,
     lattice_extent: Optional[int] = None,
     drift_method: str = 'implicit',
+    strain_schedule: Optional[space.IntegerShearSchedule] = None,
     **sd_kwargs) -> Simulator:
   """Fast Stokesian Dynamics Brownian dynamics with the shearing utilities.
 
@@ -2813,6 +2920,11 @@ def sd_with_shear(
   Brownian noise while omitting thermal drift for diagnostic comparisons.
   Extra solver knobs pass through `sd_kwargs` to `hydro.build_sd_brownian_step`.
 
+  Exact strain: pass `strain_schedule=space.integer_shear_schedule(rate, dt,
+  step0=k0)` instead of `shear_vector_schedule`; see `rpy_with_shear`. The
+  ambient gradient then uses the exact rate (`L[0, 1] = rate`) instead of a
+  finite difference of the float32 strain.
+
   Returns `(init_fn, apply_fn)`; `apply_fn(state)` advances one step.  The
   hydrodynamic stresslet is at `state.stresslet`; neighbor-list overflow is
   observable in `state.diagnostics`, along with solve and sampler failures.
@@ -2833,8 +2945,14 @@ def sd_with_shear(
   box = box_of(t=t0)
   dim = box.shape[0]
 
+  _check_strain_schedule(strain_schedule, dt=dt, remap=remap,
+                         name='sd_with_shear',
+                         float_schedule=shear_vector_schedule)
   sf_xy, sf_xz, sf_yz = _normalize_rpy_shear_vector_schedule(
       shear_vector_schedule)
+  if strain_schedule is not None:
+    # Only sizes the Ewald parameters (see constrained_rpy_with_shear).
+    shear_vector_schedule = strain_schedule.as_shear_vector_schedule()
 
   xi, rcut, P, Mgrid, theta, lattice_extent = _resolve_constrained_ewald_params(
       space_fns=space_fns, a=a, t0=float(t0), xi=xi, rcut=rcut, P=P,
@@ -2852,7 +2970,7 @@ def sd_with_shear(
   def init_fn(key, R, **kwargs):
     shear_kwargs = dict(kwargs)
     curr_xy, curr_xz, curr_yz = _init_reduced_shear(
-        sf_xy, sf_xz, sf_yz, t0, dim, remap)
+        sf_xy, sf_xz, sf_yz, t0, dim, remap, strain_schedule)
     shear_kwargs.update(_shear_kwargs_from_dim(dim, curr_xy, curr_xz, curr_yz))
 
     q = jnp.asarray(R, dtype=hydro_sd.REAL_DTYPE)
@@ -2883,7 +3001,8 @@ def sd_with_shear(
         state.positions,
         sf_xy=sf_xy, sf_xz=sf_xz, sf_yz=sf_yz,
         time_prev=time_prev, time_next=time_next,
-        dim=dim, remap=remap, fractional_coordinates=fractional_coordinates)
+        dim=dim, remap=remap, fractional_coordinates=fractional_coordinates,
+        strain_schedule=strain_schedule, prev_step=prev_step)
     shear = _shear_kwargs_from_dim(dim, curr_xy, curr_xz, curr_yz)
 
     force = force_fn(q, **{**step_kwargs, **shear})
@@ -2891,8 +3010,14 @@ def sd_with_shear(
               if (with_torque and torque_fn) else None)
 
     # Ambient velocity gradient driven by the schedule strain rate at this step.
-    L_inf = _sd_ambient_gradient(box_of, sf_xy, sf_xz, sf_yz, dim,
-                                 time_next, _dt)
+    if strain_schedule is None:
+      L_inf = _sd_ambient_gradient(box_of, sf_xy, sf_xz, sf_yz, dim,
+                                   time_next, _dt)
+    else:
+      L_inf = _schedule_velocity_gradient(
+          _current_box_from_reduced_shear(box_of, dim, curr_xy, curr_xz,
+                                          curr_yz),
+          strain_schedule.strain_rate, dim)
     E_inf = 0.5 * (L_inf + L_inf.T)
 
     q_new, S5, info = step_fn(
@@ -3439,7 +3564,9 @@ def brownian_hard_sphere(energy_or_force_fn: Callable[..., Array],
                          fractional_coordinates: bool = True,
                          remap: bool = True,
                          box: Optional[Box] = None,
-                         box_fn: Optional[Callable[..., Box]] = None) -> Simulator:
+                         box_fn: Optional[Callable[..., Box]] = None,
+                         strain_schedule: Optional[space.IntegerShearSchedule] = None
+                         ) -> Simulator:
   """Hard-sphere Brownian dynamics via Strating's event-driven method under shear.
 
   Args:
@@ -3461,6 +3588,12 @@ def brownian_hard_sphere(energy_or_force_fn: Callable[..., Array],
     fractional_coordinates: If True, positions are fractional coordinates in [0, 1).
     remap: If True, use reduced shear (gamma in [-0.5, 0.5)) and remap coords at
       half-integer crossings when using fractional positions.
+    strain_schedule: Optional exact schedule from
+      `space.integer_shear_schedule(rate, dt, step0=k0)`, used instead of
+      `shear_schedule` (which must then be None). The flip count and reduced
+      strain at the start of each step come from integer arithmetic on the
+      global step `k0 + state.step`, the strain rate is exact, and the remap
+      time within the step is computed from the reduced strain.
     box: Optional constant box used to compute the collisional stress tensor.
     box_fn: Optional callable returning the box (e.g. `box_of` from
       `space.shearing`). If provided, stress is normalized by the box volume.
@@ -3542,6 +3675,9 @@ def brownian_hard_sphere(energy_or_force_fn: Callable[..., Array],
   else:
     _box_at_time = box_fn
 
+  _check_strain_schedule(strain_schedule, dt=dt, remap=remap,
+                         name='brownian_hard_sphere',
+                         float_schedule=shear_schedule)
   sf_xy, sf_xz, sf_yz = _normalize_shear_schedule(shear_schedule)
   shear_at = _make_shear_at(sf_xy, sf_xz, sf_yz)
 
@@ -3714,28 +3850,46 @@ def brownian_hard_sphere(energy_or_force_fn: Callable[..., Array],
 
     neighbor = step_kwargs.get('neighbor', None)
 
-    # --- Shear rate (unwrapped, for affine velocity) ---
-    gamma_xy_0, gamma_xz_0, gamma_yz_0 = shear_at(time, dim)
-    gamma_xy_1, gamma_xz_1, gamma_yz_1 = shear_at(time + dt, dim)
-    g_dot_xy = (gamma_xy_1 - gamma_xy_0) / dt
-    g_dot_xz = (gamma_xz_1 - gamma_xz_0) / dt
-    g_dot_yz = (gamma_yz_1 - gamma_yz_0) / dt
-
-    # --- Reduced shear (for force kernels / consistency with shearing remap) ---
-    # We track the integer "winding numbers" (m_xy, etc.) which count how many times
-    # the shear strain has wrapped around. This is crucial for Lees-Edwards boundary 
-    # conditions to ensure particles wrap correctly across the sheared periodic box.
-    if remap:
-      curr_xy, curr_xz, curr_yz, m_prev_xy, m_prev_xz, m_prev_yz = _reduce_shear_strain(
-          gamma_xy_0, gamma_xz_0, gamma_yz_0, dim)
-      _, _, _, m_curr_xy, m_curr_xz, m_curr_yz = _reduce_shear_strain(
-          gamma_xy_1, gamma_xz_1, gamma_yz_1, dim)
-      m_xy = (m_curr_xy - m_prev_xy).astype(jnp.int32)
-      m_xz = (m_curr_xz - m_prev_xz).astype(jnp.int32)
-      m_yz = (m_curr_yz - m_prev_yz).astype(jnp.int32)
+    if strain_schedule is not None:
+      # Exact bookkeeping: integer flip counts, exact rate, and the strain at
+      # the start of the step expressed as its reduced value (m_prev = 0 and
+      # gamma_0 = r_k), so the in-step crossing time (1/2 sign - r_k) / gdot
+      # is resolved in float32 at any total strain.
+      step_k = jnp.asarray(prev_step).astype(jnp.int32)
+      m_k, r_k = strain_schedule(step_k)
+      m_k1, _ = strain_schedule(step_k + jnp.int32(1))
+      zero = _c(0.0)
+      g_dot_xy = _c(strain_schedule.strain_rate)
+      g_dot_xz = g_dot_yz = zero
+      curr_xy = jnp.asarray(r_k, dtype=work_dtype)
+      curr_xz = curr_yz = zero
+      gamma_xy_0, gamma_xz_0, gamma_yz_0 = curr_xy, zero, zero
+      m_prev_xy = m_prev_xz = m_prev_yz = jnp.array(0, dtype=jnp.int32)
+      m_xy = (m_k1 - m_k).astype(jnp.int32)
+      m_xz = m_yz = jnp.array(0, dtype=jnp.int32)
     else:
-      curr_xy, curr_xz, curr_yz = gamma_xy_0, gamma_xz_0, gamma_yz_0
-      m_xy = m_xz = m_yz = jnp.array(0, dtype=jnp.int32)
+      # --- Shear rate (unwrapped, for affine velocity) ---
+      gamma_xy_0, gamma_xz_0, gamma_yz_0 = shear_at(time, dim)
+      gamma_xy_1, gamma_xz_1, gamma_yz_1 = shear_at(time + dt, dim)
+      g_dot_xy = (gamma_xy_1 - gamma_xy_0) / dt
+      g_dot_xz = (gamma_xz_1 - gamma_xz_0) / dt
+      g_dot_yz = (gamma_yz_1 - gamma_yz_0) / dt
+
+      # --- Reduced shear (for force kernels / consistency with shearing remap) ---
+      # We track the integer "winding numbers" (m_xy, etc.) which count how many times
+      # the shear strain has wrapped around. This is crucial for Lees-Edwards boundary 
+      # conditions to ensure particles wrap correctly across the sheared periodic box.
+      if remap:
+        curr_xy, curr_xz, curr_yz, m_prev_xy, m_prev_xz, m_prev_yz = _reduce_shear_strain(
+            gamma_xy_0, gamma_xz_0, gamma_yz_0, dim)
+        _, _, _, m_curr_xy, m_curr_xz, m_curr_yz = _reduce_shear_strain(
+            gamma_xy_1, gamma_xz_1, gamma_yz_1, dim)
+        m_xy = (m_curr_xy - m_prev_xy).astype(jnp.int32)
+        m_xz = (m_curr_xz - m_prev_xz).astype(jnp.int32)
+        m_yz = (m_curr_yz - m_prev_yz).astype(jnp.int32)
+      else:
+        curr_xy, curr_xz, curr_yz = gamma_xy_0, gamma_xz_0, gamma_yz_0
+        m_xy = m_xz = m_yz = jnp.array(0, dtype=jnp.int32)
 
     # Guard against multiple remap crossings in a single step. This is rare and
     # can be avoided by reducing dt (or disabling remap).
