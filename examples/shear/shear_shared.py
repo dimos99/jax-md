@@ -5,7 +5,6 @@ from decimal import Decimal
 from decimal import InvalidOperation
 
 import jax.numpy as jnp
-from jax import lax
 
 
 def parse_int_like(value: str) -> int:
@@ -49,20 +48,3 @@ def wrap_neighbor_energy(
   return _wrapped
 
 
-def predict_xy_remapped_positions_for_next_force(
-  positions_fractional,
-  *,
-  gamma_prev,
-  gamma_next,
-):
-  """Predicts positions after any discrete xy shear-remap wrap."""
-  m_prev = jnp.floor(jnp.asarray(gamma_prev) + 0.5)
-  m_next = jnp.floor(jnp.asarray(gamma_next) + 0.5)
-  dm = (m_next - m_prev).astype(jnp.int32)
-
-  def _apply(R):
-    dm_cast = jnp.asarray(dm, dtype=R.dtype)
-    x_new = jnp.mod(R[:, 0] + dm_cast * R[:, 1], 1.0)
-    return R.at[:, 0].set(x_new)
-
-  return lax.cond(jnp.not_equal(dm, 0), _apply, lambda R: R, positions_fractional)

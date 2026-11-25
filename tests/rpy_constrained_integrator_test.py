@@ -91,8 +91,7 @@ def test_zero_shear_schedule_adds_nothing():
   R = _positions()
   box = jnp.eye(3, dtype=_dtype()) * _LENGTH
   disp, shift, box_of = space.shearing(
-      box, shear_schedule=lambda t: 0.0 * t,
-      fractional_coordinates=True, remap=True)
+      box, fractional_coordinates=True, remap=True)
   energy_fn = _energy_fn(disp)
   force_fn = quantity.canonicalize_force(energy_fn)
   zero_g = dict(gamma_xy=0.0, gamma_xz=0.0, gamma_yz=0.0)
@@ -129,8 +128,7 @@ def test_remap_keeps_strain_bounded_and_no_overflow():
   box = jnp.eye(3, dtype=_dtype()) * _LENGTH
   gamma_dot, dt = 10.0, 1e-2
   disp, shift, box_of = space.shearing(
-      box, shear_schedule=lambda t: gamma_dot * t,
-      fractional_coordinates=True, remap=True)
+      box, fractional_coordinates=True, remap=True)
   energy_fn = _energy_fn(disp)
 
   init_fn, apply_fn = simulate.constrained_rpy_with_shear(
@@ -144,8 +142,10 @@ def test_remap_keeps_strain_bounded_and_no_overflow():
   for _ in range(n_steps):
     state = apply_j(state)
     total = gamma_dot * float(state.time)
-    reduced = total - np.floor(total + 0.5)
+    reduced = float(state.shear_tilt[0])
     assert -0.5 <= reduced < 0.5
+    np.testing.assert_allclose(int(state.shear_flip[0]) + reduced, total,
+                               atol=1e-5)
     assert not bool(
         state.brownian_state.rpy_state.real.neighbors.did_buffer_overflow)
   assert bool(jnp.all(jnp.isfinite(state.real_position)))
@@ -155,8 +155,7 @@ def test_shapes_and_determinism():
   R = _positions()
   box = jnp.eye(3, dtype=_dtype()) * _LENGTH
   disp, shift, box_of = space.shearing(
-      box, shear_schedule=lambda t: 0.5 * t,
-      fractional_coordinates=True, remap=True)
+      box, fractional_coordinates=True, remap=True)
   energy_fn = _energy_fn(disp)
 
   init_fn, apply_fn = simulate.constrained_rpy_with_shear(
@@ -182,8 +181,7 @@ def test_with_torque_passthrough_and_gating():
   R = _positions()
   box = jnp.eye(3, dtype=_dtype()) * _LENGTH
   disp, shift, box_of = space.shearing(
-      box, shear_schedule=lambda t: 0.0 * t,
-      fractional_coordinates=True, remap=True)
+      box, fractional_coordinates=True, remap=True)
   energy_fn = _energy_fn(disp)
   torque_fn = lambda x, **kw: jnp.ones_like(x)
 
@@ -236,8 +234,7 @@ def test_shear_auto_estimates_params_when_xi_omitted():
   box = jnp.eye(3, dtype=_dtype()) * _LENGTH
   gamma_dot = 0.5
   disp, shift, box_of = space.shearing(
-      box, shear_schedule=lambda t: gamma_dot * t,
-      fractional_coordinates=True, remap=True)
+      box, fractional_coordinates=True, remap=True)
   energy_fn = _energy_fn(disp)
 
   init_fn, apply_fn = simulate.constrained_rpy_with_shear(
@@ -283,7 +280,7 @@ def test_explicit_grid_is_not_overridden_by_estimated_theta():
   box = jnp.eye(3, dtype=_dtype()) * _LENGTH
   space_fns = space.periodic_general(box, fractional_coordinates=True)
   resolve = lambda **kw: _resolve_constrained_ewald_params(
-      space_fns=space_fns, a=_A, t0=0.0, tol=1e-3, n_particles=None,
+      space_fns=space_fns, a=_A, tol=1e-3, n_particles=None,
       phi=None, **kw)
 
   # Fully explicit apart from theta: nothing is estimated, theta stays None.

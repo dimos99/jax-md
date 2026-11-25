@@ -20,7 +20,6 @@ from hard_sphere_2d_polydisperse_cli import build_internal_config
 from hard_sphere_2d_polydisperse_cli import parse_args
 from hard_sphere_2d_polydisperse_cli import resolve_runtime_settings
 from shear_console import get_console
-from shear_init import _build_reduced_xy_box_fn
 from shear_init import _min_pair_distance
 from shear_output import RunDumper
 from shear_output import _to_jsonable
@@ -28,8 +27,6 @@ from shear_output import write_lammps_data
 from shear_prepare_utils import _build_format_map
 from shear_prepare_utils import _write_params_json
 from shear_runtime_utils import _allocate_probe_sized_neighbor
-from shear_time_utils import _predict_xy_remapped_positions_for_next_force
-from shear_time_utils import _state_next_time_from_step
 from shear_time_utils import _state_step
 from shear_time_utils import _state_time_from_step
 
@@ -639,7 +636,6 @@ def main():
     base_box, fractional_coordinates=True)
   displacement, shift, box_of = space.shearing(
     base_box,
-    shear_schedule=shear_schedule,
     fractional_coordinates=True,
     remap=True,
   )
@@ -769,7 +765,6 @@ def main():
   params_path = _write_params_json(out_dir, params)
   _CONSOLE.info(f'Wrote parameters to {params_path}')
 
-  dump_box_fn = _build_reduced_xy_box_fn(base_box_np, shear_rate)
   dumper = RunDumper(
     out_dir,
     box_size,
@@ -777,7 +772,6 @@ def main():
     dt,
     args.traj_every,
     args.stress_every,
-    box_fn=dump_box_fn,
     base_box=base_box_np,
     shear_rate=shear_rate,
     time_offset=shear_t0,
@@ -801,29 +795,23 @@ def main():
 
   @jit
   def run_one_step(state_in, collision_neighbor_in):
-    next_time = _state_next_time_from_step(state_in, dt=dt, t0=shear_t0)
-    next_box = box_of(t=next_time)
-    pos_for_neighbor = _predict_xy_remapped_positions_for_next_force(
-      state_in, dt=dt, shear_rate=shear_rate, t0=shear_t0)
+    # The list from the previous step holds the pairs of the current
+    # configuration; update it once, afterwards, with the integrator's box.
+    state_out = apply_fn(state_in, neighbor=collision_neighbor_in)
     collision_neighbor_out = collision_neighbor_in.update(
-      pos_for_neighbor, box=next_box)
-    state_out = apply_fn(state_in, neighbor=collision_neighbor_out)
-    curr_time = _state_time_from_step(state_out, dt=dt, t0=shear_t0)
-    curr_box = box_of(t=curr_time)
-    collision_neighbor_out = collision_neighbor_out.update(
-      state_out.position, box=curr_box)
+      state_out.position, box=simulate.shear_box(box_of, state_out))
     return state_out, collision_neighbor_out
 
   @jit
   def evaluate_stress(state_in):
     step = _state_step(state_in, dt=dt, t0=shear_t0)
     curr_time = _state_time_from_step(state_in, dt=dt, t0=shear_t0)
-    strain = jnp.asarray(shear_rate, dtype=curr_time.dtype) * curr_time
+    strain = state_in.shear_flip[0] + state_in.shear_tilt[0]
     return step, curr_time, strain, state_in.stress
 
   try:
     state = init_fn(run_key, R0)
-    box_t0 = box_of(t=shear_t0)
+    box_t0 = simulate.shear_box(box_of, state)
     collision_build_box = jnp.asarray(
       collision_build_box_info['box'], dtype=base_box.dtype)
     collision_neighbor = _allocate_probe_sized_neighbor(
@@ -853,6 +841,8 @@ def main():
         None,
         np.asarray(state.position, dtype=float)[np.newaxis],
         traj_steps=np.array([0], dtype=np.int64),
+        traj_shear_flips=np.asarray(state.shear_flip)[np.newaxis],
+        traj_shear_tilts=np.asarray(state.shear_tilt)[np.newaxis],
       )
 
     steps_done = 0
@@ -885,9 +875,15 @@ def main():
         out_traj_step = int(np.asarray(_state_step(state, dt=dt, t0=shear_t0)))
         out_traj_steps = np.array([out_traj_step], dtype=np.int64)
         out_traj_positions = np.asarray(state.position, dtype=float)[np.newaxis]
+        out_traj_flips = np.asarray(state.shear_flip)[np.newaxis]
+        out_traj_tilts = np.asarray(state.shear_tilt)[np.newaxis]
       else:
         out_traj_steps = None
         out_traj_positions = None
+        out_traj_flips = None
+        out_traj_tilts = None
+        out_traj_flips = np.asarray(state.shear_flip)[np.newaxis]
+        out_traj_tilts = np.asarray(state.shear_tilt)[np.newaxis]
 
       if emit_stress or emit_traj:
         dumper.dump(
@@ -897,6 +893,8 @@ def main():
           None,
           out_traj_positions,
           traj_steps=out_traj_steps,
+          traj_shear_flips=out_traj_flips,
+          traj_shear_tilts=out_traj_tilts,
         )
 
       if args.progress_every > 0 and (steps_done % args.progress_every == 0):
@@ -904,7 +902,7 @@ def main():
 
     final_step = int(np.asarray(_state_step(state, dt=dt, t0=shear_t0)))
     final_time = final_step * dt + float(shear_t0)
-    final_box = np.asarray(dump_box_fn(t=final_time), dtype=float)
+    final_box = np.asarray(simulate.shear_box(box_of, state), dtype=float)
     pos_frac = np.mod(np.asarray(state.position, dtype=float), 1.0)
     pos_real = np.asarray(pos_frac @ final_box.T, dtype=float)
     confout_path = os.path.join(out_dir, 'confout.data')

@@ -402,6 +402,8 @@ def _stack_rpy_states(states):
     step=jnp.stack([state.step for state in states], axis=0),
     time=jnp.stack([state.time for state in states], axis=0),
     force=jnp.stack([state.force for state in states], axis=0),
+    shear_flip=jnp.stack([state.shear_flip for state in states], axis=0),
+    shear_tilt=jnp.stack([state.shear_tilt for state in states], axis=0),
   )
 
 

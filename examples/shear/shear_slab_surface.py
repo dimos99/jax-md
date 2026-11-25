@@ -21,14 +21,12 @@ from jax_md import space
 from jax_md.hydro import rpy
 
 from shear_console import get_console
-from shear_init import _build_reduced_xy_box_fn
 from shear_init import _min_pair_distance
 from shear_init import _relax_positions
 from shear_output import RunDumper
 from shear_output import _to_jsonable
 from shear_output import write_lammps_data
 from shear_shared import parse_int_like
-from shear_shared import predict_xy_remapped_positions_for_next_force
 from shear_shared import wrap_neighbor_energy
 
 _CONSOLE = get_console()
@@ -149,16 +147,6 @@ def _check_neighbor_health(neighbors, stage: str) -> None:
     )
 
 
-def _predict_xy_remapped_positions_for_next_force(state, dt: float, shear_rate: float):
-  gamma_prev = shear_rate * jnp.asarray(state.time)
-  gamma_next = shear_rate * (jnp.asarray(state.time) + jnp.asarray(dt))
-  return predict_xy_remapped_positions_for_next_force(
-    state.integrator_position,
-    gamma_prev=gamma_prev,
-    gamma_next=gamma_next,
-  )
-
-
 def _max_abs_z_drift(positions_frac: np.ndarray, z0_frac: float) -> float:
   return float(np.max(np.abs(np.asarray(positions_frac)[:, 2] - float(z0_frac))))
 
@@ -275,7 +263,6 @@ def main(argv=None):
   phi_volume = geometry['phi_volume']
   D0 = geometry['D0']
   shear_rate = geometry['shear_rate']
-  shear_schedule = geometry['shear_schedule']
   shear_vector_schedule = geometry['shear_vector_schedule']
 
   _CONSOLE.section('System')
@@ -287,7 +274,6 @@ def main(argv=None):
 
   displacement, shift_base, box_of = space.shearing(
     base_box,
-    shear_schedule=shear_schedule,
     fractional_coordinates=True,
     remap=True,
   )
@@ -399,9 +385,12 @@ def main(argv=None):
   )
 
   state = init_fn(run_key, R0)
+  # Size the cells for the most tilted box the run can reach (reduced tilt
+  # -1/2), so cell_size_too_small cannot trigger as the tilt grows.
   interaction_neighbor = interaction_neighbor_fn.allocate(
     state.integrator_position,
-    box=box_of(t=0.0),
+    box=simulate.shear_box(box_of, state),
+    build_box=box_of(gamma_xy=-0.5, gamma_xz=0.0, gamma_yz=0.0),
   )
   _check_neighbor_health(interaction_neighbor, stage='init')
 
@@ -470,7 +459,6 @@ def main(argv=None):
   )
   _CONSOLE.info(f'Wrote initial configuration to {confin_path}')
 
-  dump_box_fn = _build_reduced_xy_box_fn(base_box_np, shear_rate)
   dumper = RunDumper(
     out_dir=out_dir,
     box_size=lxy,
@@ -478,7 +466,6 @@ def main(argv=None):
     dt=dt,
     traj_every=int(args.traj_every),
     stress_every=0,
-    box_fn=dump_box_fn,
     base_box=base_box_np,
     shear_rate=shear_rate,
     time_offset=0.0,
@@ -488,18 +475,13 @@ def main(argv=None):
 
   @jax.jit
   def _step(state_in, interaction_neighbor_in):
-    next_time = jnp.asarray(state_in.time) + jnp.asarray(dt, dtype=state_in.time.dtype)
-    next_box = box_of(t=next_time)
-    pos_for_neighbor = _predict_xy_remapped_positions_for_next_force(
-      state_in,
-      dt=dt,
-      shear_rate=shear_rate,
-    )
+    # The list from the previous step holds the pairs of the current
+    # configuration; update it once, afterwards, with the integrator's box.
+    state_out = apply_fn(state_in, interaction_neighbor=interaction_neighbor_in)
     interaction_neighbor_out = interaction_neighbor_in.update(
-      pos_for_neighbor,
-      box=next_box,
+      state_out.integrator_position,
+      box=simulate.shear_box(box_of, state_out),
     )
-    state_out = apply_fn(state_in, interaction_neighbor=interaction_neighbor_out)
     return state_out, interaction_neighbor_out
 
   z_drift_events = 0
@@ -512,6 +494,8 @@ def main(argv=None):
       None,
       np.asarray(state.integrator_position, dtype=float)[np.newaxis],
       traj_steps=np.array([0], dtype=np.int64),
+      traj_shear_flips=np.asarray(state.shear_flip)[np.newaxis],
+      traj_shear_tilts=np.asarray(state.shear_tilt)[np.newaxis],
     )
 
     for _ in range(n_steps):
@@ -532,6 +516,8 @@ def main(argv=None):
           None,
           np.asarray(state.integrator_position, dtype=float)[np.newaxis],
           traj_steps=np.array([step_i], dtype=np.int64),
+          traj_shear_flips=np.asarray(state.shear_flip)[np.newaxis],
+          traj_shear_tilts=np.asarray(state.shear_tilt)[np.newaxis],
         )
 
       if int(args.progress_every) > 0 and (step_i % int(args.progress_every) == 0):
@@ -549,7 +535,7 @@ def main(argv=None):
 
   final_step = int(np.asarray(state.step))
   final_time = float(final_step * dt)
-  final_box = np.asarray(dump_box_fn(t=final_time), dtype=float)
+  final_box = np.asarray(simulate.shear_box(box_of, state), dtype=float)
   final_pos_frac = np.mod(np.asarray(state.integrator_position, dtype=float), 1.0)
   final_pos_real = np.asarray(final_pos_frac @ final_box.T, dtype=float)
   confout_path = os.path.join(out_dir, 'confout.data')

@@ -1,4 +1,4 @@
-"""rpy_with_shear driven by the exact Lees-Edwards schedule.
+"""rpy_with_shear (and constrained) under steady and oscillatory shear.
 
 Kept apart from shear_schedule_test.py because, like the other rpy_* tests,
 it must run in a pytest invocation whose x64 setting does not change during
@@ -6,6 +6,7 @@ collection (see CLAUDE.md); it works with x64 on or off.
 """
 
 from absl.testing import absltest
+from absl.testing import parameterized
 
 import jax
 import jax.numpy as jnp
@@ -13,6 +14,8 @@ import numpy as np
 
 from jax_md import dataclasses, energy, simulate, space, test_util
 from jax_md.hydro import rpy as hydro_rpy
+
+import shear_protocol_utils
 
 jax.config.parse_flags_with_absl()
 
@@ -52,7 +55,7 @@ class RPYIntegerShearTest(test_util.JAXMDTestCase):
         shear_vector_schedule=sched.as_shear_vector_schedule(), shear_remap=True)
     init, apply = simulate.rpy_with_shear(
         (disp, shift, box_of), energy.soft_sphere_pair(disp, sigma=2.0, epsilon=10.0),
-        dt, 1.0, a=1.0, eta=1 / (6 * np.pi), strain_schedule=sched,
+        dt, 1.0, a=1.0, eta=1 / (6 * np.pi), shear_vector_schedule=sched,
         **est.as_builder_kwargs())
     g = np.stack(np.meshgrid(*[np.arange(3)] * 3, indexing='ij'), -1).reshape(-1, 3)
     jitter = 0.2 * np.random.default_rng(0).uniform(-1, 1, g.shape)
@@ -63,7 +66,7 @@ class RPYIntegerShearTest(test_util.JAXMDTestCase):
       st = apply(st)
       nb = st.rpy_state.real.neighbors
       ok = ~(nb.did_buffer_overflow | nb.cell_size_too_small | nb.malformed_box)
-      return st, (st.real_position, box_of(**sched.shear_kwargs(st.step)), ok)
+      return st, (st.real_position, simulate.shear_box(box_of, st), ok)
     st, (real, boxes, ok) = jax.jit(
         lambda s: jax.lax.scan(one, s, None, length=steps))(st)
     self.assertTrue(bool(np.all(np.asarray(ok))))
@@ -71,6 +74,7 @@ class RPYIntegerShearTest(test_util.JAXMDTestCase):
     na = _max_nonaffine(real0, np.asarray(real), np.asarray(boxes), rate, dt)
     self.assertLess(na, 0.5)
     self.assertEqual(int(sched(st.step)[0]), 4)
+    self.assertEqual(int(st.shear_flip[0]), 4)
 
     # Restart: an integrator built on schedule.restart(k0), given the state at
     # global step k0 with its local counter reset, continues bitwise. (A fresh
@@ -84,7 +88,7 @@ class RPYIntegerShearTest(test_util.JAXMDTestCase):
         lambda c, _: (apply(c), None), s, None, length=more))(st_mid)[0]
     _, apply_b = simulate.rpy_with_shear(
         (disp, shift, box_of), energy.soft_sphere_pair(disp, sigma=2.0, epsilon=10.0),
-        dt, 1.0, a=1.0, eta=1 / (6 * np.pi), strain_schedule=sched.restart(k0),
+        dt, 1.0, a=1.0, eta=1 / (6 * np.pi), shear_vector_schedule=sched.restart(k0),
         t0=k0 * dt, **est.as_builder_kwargs())
     st_b = dataclasses.replace(st_mid, step=jnp.int32(0))
     st_b = jax.jit(lambda s: jax.lax.scan(
@@ -92,6 +96,17 @@ class RPYIntegerShearTest(test_util.JAXMDTestCase):
     np.testing.assert_array_equal(_bits(st_b.integrator_position),
                                   _bits(ref.integrator_position))
 
+
+
+  @parameterized.named_parameters(('_rpy', 'rpy'), ('_constrained', 'constrained'))
+  def test_oscillatory_protocol_through_flips(self, which):
+    """gamma = 0.7 sin(w t): flips +1, 0, -1, 0 at the expected steps, the
+    stored flip count and tilt follow gamma(t), and nothing jumps."""
+    out = shear_protocol_utils.run_oscillatory(which)
+    self.assertEqual(out['flips'], shear_protocol_utils.EXPECTED_FLIPS)
+    self.assertEqual(out['errors'], 0)
+    self.assertLess(out['max_tilt_error'], 2e-5)
+    self.assertLess(out['max_nonaffine'], 0.3)       # Brownian steps ~0.05
 
 
 if __name__ == '__main__':

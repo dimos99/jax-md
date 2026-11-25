@@ -1,11 +1,14 @@
-"""Tests for the exact, step-indexed Lees-Edwards schedule.
+"""Tests for the Lees-Edwards shear protocols of the shear integrators.
 
-`space.integer_shear_schedule` computes the flip count m_k = floor(k p/q + 1/2)
-and the reduced tilt r_k of global step k from integers, so that every consumer
-(integrator remap, box, a driver's neighbour list) takes the same flip decision.
-These tests pin it against exact rational arithmetic, check that it does not
-depend on the compiled context, and run the shear integrators through several
-flips with it.
+The integrators take a float protocol gamma(t) (any time dependence) or the
+exact steady-shear `space.integer_shear_schedule`. The integer schedule
+computes the flip count m_k = floor(k p/q + 1/2) and the reduced tilt r_k of
+global step k from integers; these tests pin it against exact rational
+arithmetic and check that it does not depend on the compiled context. For
+both kinds the integrators compute the flip count once per step and carry it
+in the state, so a driver that reads the box from the state can never
+disagree with them; the integrator tests run through flips with a driver
+neighbour list, check the exact strain rate, and restart from checkpoints.
 """
 
 from fractions import Fraction
@@ -17,7 +20,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from jax_md import dataclasses, energy, simulate, space, test_util
+from jax_md import dataclasses, energy, partition, simulate, space, test_util
+
+import shear_protocol_utils
 
 jax.config.parse_flags_with_absl()
 
@@ -114,30 +119,94 @@ class IntegerShearScheduleTest(test_util.JAXMDTestCase):
     disp, shift, box_of = space.shearing(10.0 * jnp.eye(3), remap=True)
     zero = lambda R, **kw: jnp.zeros((), R.dtype)
     with self.assertRaisesRegex(ValueError, 'dt'):
-      simulate.brownian_with_shear(zero, shift, 2e-4, 1.0, 1.0, strain_schedule=s)
+      simulate.brownian_with_shear(zero, shift, 2e-4, 1.0, 1.0, shear_schedule=s)
     with self.assertRaisesRegex(ValueError, 'remap'):
-      simulate.brownian_with_shear(zero, shift, 1e-4, 1.0, 1.0, strain_schedule=s,
+      simulate.brownian_with_shear(zero, shift, 1e-4, 1.0, 1.0, shear_schedule=s,
                                    remap=False)
-    with self.assertRaisesRegex(ValueError, 'not both'):
-      simulate.brownian_with_shear(zero, shift, 1e-4, 1.0, 1.0, strain_schedule=s,
-                                   shear_schedule=lambda t: t)
+    with self.assertRaisesRegex(ValueError, 't0'):
+      simulate.brownian_with_shear(zero, shift, 1e-4, 1.0, 1.0,
+                                   shear_schedule=s.restart(10), t0=0.5)
+    with self.assertRaisesRegex(TypeError, 'removed'):
+      space.shearing(10.0 * jnp.eye(3), shear_schedule=lambda t: t)
 
-  def test_exact_velocity_gradient(self):
-    """SD's ambient gradient is the exact rate, not a float32 difference."""
-    rate = 0.25
-    box = jnp.array([[20.0, -9.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 20.0]],
+
+class ShearProtocolTest(test_util.JAXMDTestCase):
+
+  def _protocol(self, schedule, dt=1e-4, t0=0.0, remap=True):
+    return simulate._ShearProtocol(schedule, dt=dt, t0=t0, remap=remap,
+                                   dtype=jnp.float32, name='test', vector=True)
+
+  def test_exact_rate_at_long_times(self):
+    """The ambient rate is d gamma/dt of the protocol, exact at t ~ 400.
+
+    Negative control: the central difference of the float32 strain that the
+    integrators used before is off by more than 10% there.
+    """
+    rate, dt, k = 0.25, 1e-4, 4_000_000                 # gamma = 100
+    lin = self._protocol(lambda t: (rate * t, 0.0 * t, 0.0 * t), dt=dt)
+    t = lin.time(k)
+    self.assertEqual(float(lin.rates(t)[0]), np.float32(rate))
+    f32 = np.float32
+    tt = f32(t)
+    fd = (f32(rate) * (tt + f32(0.5) * f32(dt)) -
+          f32(rate) * (tt - f32(0.5) * f32(dt))) / f32(dt)
+    self.assertGreater(abs(fd / rate - 1), 0.1)
+    # Oscillatory protocol on all planes: the analytic derivative.
+    g0, w = 0.7, 2 * np.pi / 0.26
+    osc = self._protocol(lambda t: (g0 * jnp.sin(w * t), 0.5 * g0 * jnp.cos(w * t),
+                                    0.0 * t))
+    for tk in (0.013, 0.2, 37.0):
+      np.testing.assert_allclose(
+          np.asarray(osc.rates(jnp.float32(tk))),
+          [g0 * w * np.cos(w * tk), -0.5 * g0 * w * np.sin(w * tk), 0.0],
+          rtol=2e-5 * max(1.0, w * tk), atol=1e-5)
+    # The integer schedule gives the rate itself.
+    exact = self._protocol(space.integer_shear_schedule('0.25', '1e-4'))
+    self.assertEqual(float(exact.rates(t)[0]), np.float32(rate))
+
+  def test_ambient_velocity_gradient(self):
+    """L = dH/dt H^-1, written out for an upper-triangular box."""
+    box = jnp.array([[20.0, -9.0, 3.0], [0.0, 20.0, 4.0], [0.0, 0.0, 18.0]],
                     dtype=jnp.float32)
-    L = np.asarray(simulate._schedule_velocity_gradient(box, rate, 3))
-    expected = np.zeros((3, 3), np.float32)
-    expected[0, 1] = rate
-    np.testing.assert_array_equal(L, expected)
-    # Tilted base box (yz): L = Hdot H^-1 with Hdot[0, 1] = rate H[1, 1].
-    box = box.at[1, 2].set(4.0)
+    rates = jnp.array([0.25, -0.1, 0.3], dtype=jnp.float32)
+    L = np.asarray(simulate._ambient_velocity_gradient(box, rates, 3))
     H = np.asarray(box, np.float64)
-    Hdot = np.zeros((3, 3)); Hdot[0, 1] = rate * H[1, 1]
-    np.testing.assert_allclose(
-        np.asarray(simulate._schedule_velocity_gradient(box, rate, 3)),
-        Hdot @ np.linalg.inv(H), rtol=1e-6, atol=1e-7)
+    Hdot = np.zeros((3, 3))
+    Hdot[0, 1] = 0.25 * H[1, 1]
+    Hdot[0, 2] = -0.1 * H[2, 2]
+    Hdot[1, 2] = 0.3 * H[2, 2]
+    np.testing.assert_allclose(L, Hdot @ np.linalg.inv(H), rtol=1e-6, atol=1e-7)
+    # Steady xy shear in an untilted base box: exactly the rate.
+    L = np.asarray(simulate._ambient_velocity_gradient(
+        box.at[1, 2].set(0.0), jnp.array([0.25, 0.0, 0.0]), 3))
+    expected = np.zeros((3, 3), np.float32)
+    expected[0, 1] = 0.25
+    np.testing.assert_array_equal(L, expected)
+
+  def test_reduced_tilt_at_half_integers(self):
+    """At and next to half-integer strains the tilt stays strictly inside
+    (-1/2, 1/2), so no later floor(r + 1/2) sees another flip, and m + r is
+    the strain to float32 accuracy. (Which side of j + 1/2 a value within an
+    ulp lands on is float rounding; it does not matter, because the
+    integrators remap by the change of the stored flip count.)"""
+    vals = [0.5, np.nextafter(np.float32(0.5), np.float32(0)), 1.5, -0.5, -1.5,
+            2.4999998, 0.0]
+    for g in vals:
+      g = np.float32(g)
+      proto = self._protocol(lambda t, g=g: (g + 0.0 * t, 0.0 * t, 0.0 * t))
+      m, r = proto.reduced(0)
+      m, r = int(m[0]), float(r[0])
+      if abs(abs(float(g)) % 1 - 0.5) > 1e-6:
+        self.assertEqual(m, int(np.floor(np.float64(g) + 0.5)))
+      self.assertTrue(-0.5 < r < 0.5, (g, r))
+      self.assertEqual(np.floor(np.float32(r) + np.float32(0.5)), 0.0)
+      self.assertLess(abs(m + r - float(g)), 3e-7)
+    # remap=False: no flips, the strain itself.
+    proto = self._protocol(lambda t: (3.7 + 0.0 * t, 0.0 * t, 0.0 * t),
+                           remap=False)
+    m, r = proto.reduced(0)
+    self.assertEqual(int(m[0]), 0)
+    np.testing.assert_allclose(float(r[0]), 3.7, rtol=1e-7)
 
 
 def _max_nonaffine(real0, real, boxes, rate, dt):
@@ -161,45 +230,117 @@ def _lattice(n_side, L):
   return jnp.asarray((g + 0.5 + jitter) / n_side, dtype=jnp.float32)
 
 
-class IntegerShearIntegratorTest(test_util.JAXMDTestCase):
+PROTOCOLS = [
+    dict(testcase_name='_float_steady', kind='float_steady'),
+    dict(testcase_name='_integer_steady', kind='integer_steady'),
+    dict(testcase_name='_float_oscillatory', kind='oscillatory'),
+]
 
-  def _brownian(self, sched, L=10.0):
+
+class ShearIntegratorTest(test_util.JAXMDTestCase):
+
+  def _brownian(self, sched, dt, L=10.0, t0=0.0, energy_fn=None):
     disp, shift, box_of = space.shearing(L * jnp.eye(3, dtype=jnp.float32),
                                          remap=True)
-    e = energy.soft_sphere_pair(disp, sigma=2.0, epsilon=10.0)
+    e = energy_fn or energy.soft_sphere_pair(disp, sigma=2.0, epsilon=10.0)
     init, apply = simulate.brownian_with_shear(
-        e, shift, float(sched.dt), 1.0, 1.0, strain_schedule=sched)
+        e, shift, dt, 1.0, 1.0, shear_schedule=sched, t0=t0)
     return init, jax.jit(apply), box_of
 
   def test_brownian_through_flips(self):
-    """Pe = 5, dt = 1e-3: flips at steps 100, 300, 500 (exact ties); the
-    trajectory stays continuous and the driver-side remap matches."""
+    """Integer schedule, Pe = 5, dt = 1e-3: flips at steps 100, 300, 500
+    (exact ties); the trajectory stays continuous and the state's flip counts
+    match the schedule and its driver-side remap."""
     rate, dt, steps = 5, 1e-3, 600
     sched = space.integer_shear_schedule(rate, dt)
-    init, apply, box_of = self._brownian(sched)
+    init, apply, box_of = self._brownian(sched, dt)
     R0 = _lattice(3, 10.0)
     st = init(jax.random.PRNGKey(0), R0)
-    real0 = np.asarray(space.transform(box_of(**sched.shear_kwargs(0)), R0))
+    real0 = np.asarray(space.transform(simulate.shear_box(box_of, st), R0))
     reals, boxes = [], []
     for _ in range(steps):
       predicted = sched.remap(st.position, st.step)
       st = apply(st)
-      # The integrator remaps exactly as the driver predicts: positions move
-      # by a Brownian step from the predicted ones, never by a box flip.
       dpos = np.asarray(st.position) - np.asarray(predicted)
       self.assertLess(np.max(np.abs(dpos - np.round(dpos))), 0.05)
-      box = box_of(**sched.shear_kwargs(st.step))
+      self.assertEqual(int(st.shear_flip[0]), int(sched(st.step)[0]))
+      box = simulate.shear_box(box_of, st)
+      np.testing.assert_array_equal(np.asarray(box),
+                                    np.asarray(box_of(**sched.shear_kwargs(st.step))))
       boxes.append(np.asarray(box))
       reals.append(np.asarray(space.transform(box, st.position)))
-    self.assertEqual(int(st.step), steps)
-    self.assertEqual(int(sched(st.step)[0]), 3)
+    self.assertEqual(int(st.shear_flip[0]), 3)
     na = _max_nonaffine(real0, np.stack(reals), boxes, rate, dt)
     self.assertLess(na, 0.5)
 
+  @parameterized.named_parameters(PROTOCOLS)
+  def test_driver_neighbor_list_through_flips(self, kind):
+    """A driver that updates its own neighbour list from the state's box
+    (`shear_box`) stays consistent with the integrator through flips: the
+    float32 steady protocol at Pe = 5, dt = 1e-4 (exact tie at step 1000,
+    where recomputing floor(Pe t + 1/2) in the driver used to disagree), the
+    integer schedule, and an oscillatory protocol flipping both ways."""
+    dt, steps, L, N = 1e-4, 1050, 8.0, 64
+    sched, expected = {
+        'float_steady': (lambda t: 5.0 * t, [(1000, 1)]),
+        'integer_steady': (space.integer_shear_schedule(5, '1e-4'), [(1000, 1)]),
+        'oscillatory': (lambda t: 0.7 * jnp.sin(2 * jnp.pi * t / 0.1), None),
+    }[kind]
+    disp, shift, box_of = space.shearing(L * jnp.eye(3, dtype=jnp.float32),
+                                         remap=True)
+    neighbor_fn, e_nl = energy.soft_sphere_neighbor_list(
+        disp, L * jnp.eye(3), sigma=1.0, fractional_coordinates=True,
+        dr_threshold=0.3, capacity_multiplier=3.0,
+        format=partition.OrderedSparse)
+    e_bf = energy.soft_sphere_pair(disp, sigma=1.0)
+
+    def efn(R, **kw):
+      nb = kw.pop('interaction_neighbor')
+      return e_nl(R, neighbor=nb, **kw)
+    init, apply = simulate.brownian_with_shear(efn, shift, dt, 1.0, 1.0,
+                                               shear_schedule=sched)
+    key = jax.random.PRNGKey(3)
+    R0 = jax.random.uniform(key, (N, 3))
+    nb = neighbor_fn.allocate(R0, box=box_of(gamma_xy=0.0),
+                              build_box=box_of(gamma_xy=-0.5))
+    st = init(key, R0, interaction_neighbor=nb)
+
+    def one(c, _):
+      st, nb = c
+      st = apply(st, interaction_neighbor=nb)
+      box = simulate.shear_box(box_of, st)
+      nb = nb.update(st.position, box=box)
+      return (st, nb), (st.shear_flip[0], space.transform(box, st.position),
+                        box, nb.did_buffer_overflow)
+    real0 = space.transform(simulate.shear_box(box_of, st), st.position)
+    (st, nb), (flips, real, boxes, overflow) = jax.jit(
+        lambda c: jax.lax.scan(one, c, None, length=steps))((st, nb))
+    self.assertFalse(bool(np.any(np.asarray(overflow))))
+    flips = np.asarray(flips)
+    changes = [(int(k) + 1, int(flips[k])) for k in np.nonzero(np.diff(
+        np.r_[0, flips]))[0]]
+    if expected is not None:
+      self.assertEqual(changes, expected)
+    else:
+      self.assertEqual([m for _, m in changes], [1, 0, -1, 0])
+    # Per-step displacement (minimum image): Brownian + soft repulsion only.
+    r = np.concatenate([np.asarray(real0)[None], np.asarray(real)], 0)
+    worst = 0.0
+    for k in range(steps):
+      H = np.asarray(boxes[k], np.float64)
+      ds = np.linalg.solve(H, (r[k + 1] - r[k]).T).T
+      ds -= np.round(ds)
+      worst = max(worst, float(np.abs(ds @ H.T).max()))
+    self.assertLess(worst, 0.2)
+    tilt = simulate._tilt_kwargs(3, st.shear_tilt)
+    np.testing.assert_allclose(float(e_nl(st.position, neighbor=nb, **tilt)),
+                               float(e_bf(st.position, **tilt)), rtol=1e-5)
+
   def test_brownian_restart_bitwise(self):
-    """N + checkpoint (positions, key, global step) + N == 2N steps."""
+    """Integer schedule: N + checkpoint (positions, key, global step) + N
+    == 2N steps, bitwise."""
     sched = space.integer_shear_schedule(50, 1e-3)
-    init, apply, _ = self._brownian(sched)
+    init, apply, _ = self._brownian(sched, 1e-3)
     R0 = _lattice(3, 10.0)
     full = init(jax.random.PRNGKey(1), R0)
     for _ in range(40):
@@ -208,12 +349,43 @@ class IntegerShearIntegratorTest(test_util.JAXMDTestCase):
     for _ in range(10):
       half = apply(half)
     k0 = sched.global_step(half.step)          # global step 10: an exact tie
-    sched_b = sched.restart(k0)
-    init_b, apply_b, _ = self._brownian(sched_b)
+    init_b, apply_b, _ = self._brownian(sched.restart(k0), 1e-3)
     st = init_b(half.rng, half.position)
     for _ in range(30):
       st = apply_b(st)
     np.testing.assert_array_equal(_bits(st.position), _bits(full.position))
+    np.testing.assert_array_equal(np.asarray(st.shear_flip),
+                                  np.asarray(full.shear_flip))
+
+  def test_float_restart_keeps_checkpoint_basis(self):
+    """A float protocol restarted at a tie: positions written in the basis
+    before the flip (`init_fn(..., shear_flip=...)`) are remapped to the basis
+    of the restart step, so the real configuration is unchanged."""
+    dt = 1e-3
+    proto = lambda t: 5.0 * t                    # tie at t = 0.1 (step 100)
+    init, apply, box_of = self._brownian(proto, dt, t0=0.1)
+    R0 = _lattice(3, 10.0)
+    st = init(jax.random.PRNGKey(4), R0, shear_flip=jnp.zeros(3, jnp.int32))
+    self.assertEqual(int(st.shear_flip[0]), 1)
+    self.assertLess(float(st.shear_tilt[0]), -0.4999)
+    # Real positions in the checkpoint's box (tilt 0.5 in basis 0 is the
+    # lattice-equivalent box of tilt -0.5 in basis 1).
+    H_ckpt = np.diag([10.0, 10.0, 10.0]); H_ckpt[0, 1] = 5.0
+    real_ckpt = np.asarray(R0, np.float64) @ H_ckpt.T
+    H = np.asarray(simulate.shear_box(box_of, st), np.float64)
+    real = np.asarray(st.position, np.float64) @ H.T
+    ds = np.linalg.solve(H, (real - real_ckpt).T).T
+    ds -= np.round(ds)
+    self.assertLess(np.abs(ds @ H.T).max(), 1e-4)
+
+  def test_hard_sphere_oscillatory_protocol_through_flips(self):
+    """brownian_hard_sphere under gamma = 0.7 sin(w t): flips +1, 0, -1, 0
+    at the expected steps (remapped inside the step), no jumps."""
+    out = shear_protocol_utils.run_oscillatory('hard_sphere')
+    self.assertEqual(out['flips'], shear_protocol_utils.EXPECTED_FLIPS)
+    self.assertEqual(out['errors'], 0)
+    self.assertLess(out['max_tilt_error'], 2e-5)
+    self.assertLess(out['max_nonaffine'], 0.3)
 
 
 if __name__ == '__main__':

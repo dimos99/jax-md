@@ -54,7 +54,7 @@ def _plot_unit_cell(H, fname, points=None, title=None):
     
 # --- Energy / force helpers (for validation) ---------------------------------
 
-def _make_pair_energy_and_forces(disp_fn, rc: float, k: float = 1.0, *, gamma=None, t=None):
+def _make_pair_energy_and_forces(disp_fn, rc: float, k: float = 1.0, *, gamma=None):
     """Return (E_fn, F_fn) that compute energy and forces for a *fixed* pair list.
 
     Each returned function expects (R, pairs) where pairs is int array (M,2) with i<j.
@@ -65,9 +65,7 @@ def _make_pair_energy_and_forces(disp_fn, rc: float, k: float = 1.0, *, gamma=No
 
     def _disp(a, b):
         if gamma is not None:
-            return disp_fn(a, b, gamma=gamma, t=0.0)
-        if t is not None:
-            return disp_fn(a, b, t=t)
+            return disp_fn(a, b, gamma=gamma)
         return disp_fn(a, b)
 
     def _energy(R, pairs):
@@ -163,10 +161,10 @@ def _pairs_from_nl(nl, disp_fn=None, positions=None, r_cutoff=None, **disp_kwarg
 
 
 
-def _bruteforce_pairs(disp_fn, R, *, gamma=None, t=None, r_cutoff=1.0):
+def _bruteforce_pairs(disp_fn, R, *, gamma=None, r_cutoff=1.0):
     """Return undirected (i,j) with i<j whose distance < r_cutoff, using disp_fn.
     R is an array-like of shape (N, dim); disp_fn has signature disp(Ra,Rb, **kw).
-    Pass either gamma or t (or neither if disp_fn ignores both).
+    Pass gamma (or None if disp_fn needs no tilt).
     """
     import numpy as _np
     R = _np.asarray(R)
@@ -174,9 +172,7 @@ def _bruteforce_pairs(disp_fn, R, *, gamma=None, t=None, r_cutoff=1.0):
 
     def _d(a, b):
         if gamma is not None:
-            return _np.linalg.norm(_np.asarray(disp_fn(a, b, gamma=gamma, t=0.0)))
-        if t is not None:
-            return _np.linalg.norm(_np.asarray(disp_fn(a, b, t=t)))
+            return _np.linalg.norm(_np.asarray(disp_fn(a, b, gamma=gamma)))
         return _np.linalg.norm(_np.asarray(disp_fn(a, b)))
 
     pairs = []
@@ -203,46 +199,48 @@ def test_zero_shear_matches_periodic_general(dim, fractional):
     Rb = jax.random.uniform(key, (5, dim))
     # Vectorize displacement comparisons.
     dR1 = jax.vmap(disp_pg)(Ra, Rb)
-    dR2 = jax.vmap(lambda a, b: disp_s(a, b, t=1.23))(Ra, Rb)   # any t; gamma = 0 anyway
+    dR2 = jax.vmap(lambda a, b: disp_s(a, b, gamma=0.0))(Ra, Rb)
     np.testing.assert_allclose(dR1, dR2, atol=1e-6)
 
     dR = jax.random.normal(key, (5, dim))
     # Vectorize shift comparisons.
     R1 = jax.vmap(shift_pg)(Ra, dR)
-    R2 = jax.vmap(lambda r, dr: shift_s(r, dr, t=0.5))(Ra, dR)
+    R2 = jax.vmap(lambda r, dr: shift_s(r, dr, gamma=0.0))(Ra, dR)
     np.testing.assert_allclose(R1, R2, atol=1e-6)
 
 @pytest.mark.parametrize("dim", [2, 3])
-def test_box_time_remap_and_overrides(dim):
+def test_box_tilt_remap_and_overrides(dim):
     L = [3.0, 2.0] if dim == 2 else [3.0, 2.0, 4.0]
     B = make_box(*L)
     gamma_dot = 0.1
-    _, _, box_of = space.shearing(B, shear_schedule=lambda t: gamma_dot * t, fractional_coordinates=True, remap=False)
-
-    t1, t2 = 1.0, 3.5
-    H1 = box_of(t=t1)
-    H2 = box_of(t=t2)
     Ly = L[1]
-    np.testing.assert_allclose(sheared_xy(H2) - sheared_xy(H1), (t2 - t1) * gamma_dot * Ly, atol=1e-7)
+    _, _, box_of = space.shearing(B, fractional_coordinates=True, remap=False)
+    H1 = box_of(gamma=0.1)
+    H2 = box_of(gamma=0.35)
+    np.testing.assert_allclose(sheared_xy(H2) - sheared_xy(H1), 0.25 * Ly, atol=1e-7)
 
-    # remap=True wraps gamma
-    _, _, box_ofR = space.shearing(B, shear_schedule=lambda t: 1.0 * t, fractional_coordinates=True, remap=True)
-    for t in [0.0, 0.49, 0.51, 1.49, -0.51]:
-        H = box_ofR(t=t)
-        delta_xy = sheared_xy(H) - sheared_xy(B)
+    # remap=True wraps gamma; it needs Lx == Ly, since only then is a flip
+    # of the xy tilt by 1 a lattice translation.
+    with pytest.raises(ValueError, match='Lx == Ly'):
+        space.shearing(B, fractional_coordinates=True, remap=True)
+    B_sq = make_box(Ly, *L[1:])
+    _, _, box_ofR = space.shearing(B_sq, fractional_coordinates=True, remap=True)
+    for g in [0.0, 0.49, 0.51, 1.49, -0.51]:
+        H = box_ofR(gamma=g)
+        delta_xy = sheared_xy(H) - sheared_xy(B_sq)
         assert -0.5 * Ly - 1e-7 <= float(delta_xy) < 0.5 * Ly + 1e-7
 
-    # gamma override ignores shear_schedule
-    _, _, box_override = space.shearing(B, shear_schedule=lambda t: 123.0 * t, fractional_coordinates=True, remap=False)
-    H_override = box_override(t=10.0, gamma=0.2)
-    np.testing.assert_allclose(sheared_xy(H_override), sheared_xy(B) + 0.2 * Ly, atol=1e-7)
+    # There is no time schedule: t= is ignored and a missing tilt is zero.
+    np.testing.assert_allclose(box_of(t=10.0), B)
+    np.testing.assert_allclose(box_of(), B)
+    np.testing.assert_allclose(box_of(t=10.0, gamma=0.2), box_of(gamma=0.2))
 
     # keep_base_xy behavior
     base = make_box(*L).at[0,1].set(0.25)
     _, _, box_keep = space.shearing(base, keep_base_xy=True)
     _, _, box_ow = space.shearing(base, keep_base_xy=False)
-    Hk = box_keep(gamma=gamma_dot, t=0.0)
-    Ho = box_ow(gamma=gamma_dot, t=0.0)
+    Hk = box_keep(gamma=gamma_dot)
+    Ho = box_ow(gamma=gamma_dot)
     np.testing.assert_allclose(sheared_xy(Hk), 0.25 + gamma_dot * Ly, atol=1e-7)
     np.testing.assert_allclose(sheared_xy(Ho), gamma_dot * Ly, atol=1e-7)
 
@@ -250,10 +248,9 @@ def test_box_time_remap_and_overrides(dim):
 def test_remap_gamma_override_half_integer_precision_boundary():
     # Boundary-sensitive remap path: gamma just below 0.5 must remain pre-wrap.
     Ly = 2.0
-    base = jnp.diag(jnp.array([3.0, Ly], dtype=jnp.float64))
+    base = jnp.diag(jnp.array([Ly, Ly], dtype=jnp.float64))
     _, _, box_of = space.shearing(
         base,
-        shear_schedule=lambda t: 123.0 * t,
         fractional_coordinates=True,
         remap=True,
     )
@@ -261,8 +258,8 @@ def test_remap_gamma_override_half_integer_precision_boundary():
     eps = jnp.array(5e-10, dtype=jnp.float64)
     gamma_before = jnp.array(0.5, dtype=jnp.float64) - eps
     gamma_at = jnp.array(0.5, dtype=jnp.float64)
-    H_before = box_of(gamma=gamma_before, t=0.0)
-    H_at = box_of(gamma=gamma_at, t=0.0)
+    H_before = box_of(gamma=gamma_before)
+    H_at = box_of(gamma=gamma_at)
 
     delta_before = sheared_xy(H_before) - sheared_xy(base)
     delta_at = sheared_xy(H_at) - sheared_xy(base)
@@ -270,33 +267,6 @@ def test_remap_gamma_override_half_integer_precision_boundary():
     np.testing.assert_allclose(delta_before, gamma_before * Ly, rtol=0.0, atol=1e-12)
     np.testing.assert_allclose(delta_at, -0.5 * Ly, rtol=0.0, atol=1e-12)
 
-
-def test_simulate_remap_helpers_preserve_half_integer_precision_boundary():
-    eps = jnp.array(5e-10, dtype=jnp.float64)
-    sf_xy, sf_xz, sf_yz = simulate._normalize_shear_schedule(
-        lambda t: jnp.asarray(0.5, dtype=t.dtype) - eps
-    )
-    shear_at = simulate._make_shear_at(sf_xy, sf_xz, sf_yz)
-
-    gamma_before, _, _ = shear_at(jnp.array(1.0, dtype=jnp.float64), 2)
-    reduced_before, _, _, m_before, _, _ = simulate._reduce_shear_strain(
-        gamma_before, jnp.array(0.0), jnp.array(0.0), 2
-    )
-
-    sf_xy_at, sf_xz_at, sf_yz_at = simulate._normalize_shear_schedule(
-        lambda t: jnp.asarray(0.5, dtype=t.dtype)
-    )
-    shear_at_boundary = simulate._make_shear_at(sf_xy_at, sf_xz_at, sf_yz_at)
-    gamma_at, _, _ = shear_at_boundary(jnp.array(1.0, dtype=jnp.float64), 2)
-    reduced_at, _, _, m_at, _, _ = simulate._reduce_shear_strain(
-        gamma_at, jnp.array(0.0), jnp.array(0.0), 2
-    )
-
-    np.testing.assert_allclose(gamma_before, 0.5 - eps, rtol=0.0, atol=1e-12)
-    np.testing.assert_allclose(reduced_before, 0.5 - eps, rtol=0.0, atol=1e-12)
-    np.testing.assert_equal(int(m_before), 0)
-    np.testing.assert_allclose(reduced_at, -0.5, rtol=0.0, atol=1e-12)
-    np.testing.assert_equal(int(m_at), 1)
 
 @pytest.mark.parametrize("fractional", [True, False])
 def test_fractional_vs_real_paths_agree(fractional):
@@ -310,14 +280,14 @@ def test_fractional_vs_real_paths_agree(fractional):
     key = jax.random.PRNGKey(1)
     Ra_frac = jax.random.uniform(key, (10, 3))
     Rb_frac = jax.random.uniform(key, (10, 3))
-    H = box_of(gamma=gamma, t=0.0)
+    H = box_of(gamma=gamma)
 
     # Real-space positions corresponding to those fractional ones
     Ra_real = space.transform(H, Ra_frac)
     Rb_real = space.transform(H, Rb_frac)
 
-    dRF = dispF(Ra_frac, Rb_frac, gamma=gamma, t=0.0)
-    dRR = dispR(Ra_real, Rb_real, gamma=gamma, t=0.0)
+    dRF = dispF(Ra_frac, Rb_frac, gamma=gamma)
+    dRR = dispR(Ra_real, Rb_real, gamma=gamma)
     np.testing.assert_allclose(dRF, dRR, atol=1e-6)
 
 def test_minimum_image_and_antisymmetry_fractional():
@@ -332,14 +302,14 @@ def test_minimum_image_and_antisymmetry_fractional():
     Rb = Ra + d
 
     # Displacement should be H * (wrap(Ra-Rb))
-    H = box_of(gamma=gamma, t=0.0)
+    H = box_of(gamma=gamma)
     wrap = lambda x: x - jnp.round(x)
     dRf = wrap(Ra - Rb)
     dR_expected = space.transform(H, dRf)
-    dR = disp(Ra, Rb, gamma=gamma, t=0.0)
+    dR = disp(Ra, Rb, gamma=gamma)
     np.testing.assert_allclose(dR, dR_expected, atol=1e-6)
     # Antisymmetry
-    np.testing.assert_allclose(dR, -disp(Rb, Ra, gamma=gamma, t=0.0), atol=1e-6)
+    np.testing.assert_allclose(dR, -disp(Rb, Ra, gamma=gamma), atol=1e-6)
 
 def test_periodicity_across_y_face_includes_shear_offset():
     # Crossing y by +1 in fractional should shift x by gamma*Ly (in the metric),
@@ -348,40 +318,40 @@ def test_periodicity_across_y_face_includes_shear_offset():
     B = make_box(Lx, Ly, Lz)
     gamma = 0.25
     disp, shift, box_of = space.shearing(B, fractional_coordinates=True)
-    H = box_of(gamma=gamma, t=0.0)
+    H = box_of(gamma=gamma)
 
     Ra = jnp.array([[0.1, 0.99, 0.2]], dtype=jnp.float32)  # close to +y face
     Rb = jnp.array([[0.15, 0.01, 0.2]], dtype=jnp.float32) # just across the boundary
     # Direct formula: wrap in fractional, then map by H
     dRf = (Ra - Rb) - jnp.round(Ra - Rb)
     dR_expected = space.transform(H, dRf)
-    dR = disp(Ra, Rb, gamma=gamma, t=0.0)
+    dR = disp(Ra, Rb, gamma=gamma)
     np.testing.assert_allclose(dR, dR_expected, atol=1e-6)
 
 def test_jit_and_vmap_ok():
     Lx, Ly, Lz = 3.0, 2.0, 4.0
     B = make_box(Lx, Ly, Lz)
-    disp, shift, box_of = space.shearing(B, shear_schedule=lambda t: 0.2 * t, fractional_coordinates=True)
+    disp, shift, box_of = space.shearing(B, fractional_coordinates=True)
 
     Ra = jnp.array([[0.1, 0.2, 0.3],
                     [0.3, 0.0, 0.9]], dtype=jnp.float32)
     Rb = jnp.array([[0.4, 0.8, 0.7],
                     [0.31,0.99,0.1]], dtype=jnp.float32)
 
-    f = jax.jit(lambda Ra, Rb, t: disp(Ra, Rb, t=t))
-    g = jax.jit(lambda R, dR, t: shift(R, dR, t=t))
+    f = jax.jit(lambda Ra, Rb, g: disp(Ra, Rb, gamma_xy=g))
+    g = jax.jit(lambda R, dR, g: shift(R, dR, gamma_xy=g))
 
-    dR = f(Ra, Rb, 1.5)
-    R2 = g(Ra, jnp.ones_like(Ra) * 1e-3, 1.5)
+    dR = f(Ra, Rb, 0.3)
+    R2 = g(Ra, jnp.ones_like(Ra) * 1e-3, 0.3)
     assert dR.shape == Ra.shape
     assert R2.shape == Ra.shape
 
 def test_invalid_box_errors():
     # Scalar boxes now canonicalize to isotropic 3D; ensure construction succeeds.
-    space.shearing(jnp.array(3.0), shear_schedule=lambda t: 0.1 * t)
+    space.shearing(jnp.array(3.0))
     # 1D box should raise for space.shearing (needs at least 2D).
     with pytest.raises(Exception):
-        space.shearing(jnp.array([3.0]), shear_schedule=lambda t: 0.1 * t)
+        space.shearing(jnp.array([3.0]))
         
         
 def test_lattice_invariance_fractional():
@@ -392,12 +362,12 @@ def test_lattice_invariance_fractional():
     key = jax.random.PRNGKey(5)
     Ra = jax.random.uniform(key, (20, 3))
     Rb = jax.random.uniform(key, (20, 3))
-    H = box_of(gamma=gamma, t=0.0)
+    H = box_of(gamma=gamma)
 
-    d0 = disp(Ra, Rb, gamma=gamma, t=0.0)
+    d0 = disp(Ra, Rb, gamma=gamma)
     # random integer lattice shifts in {-1,0,1}
     S = jax.random.randint(key, (20, 3), -1, 2).astype(Ra.dtype)
-    d1 = disp(Ra + S, Rb + S, gamma=gamma, t=0.0)
+    d1 = disp(Ra + S, Rb + S, gamma=gamma)
     np.testing.assert_allclose(d0, d1, atol=1e-6)
 
     # Visual: sheared cell at this gamma with a few points
@@ -413,8 +383,8 @@ def test_shift_displacement_consistency_finite_steps():
     R = jax.random.uniform(key, (100, 3))
     dR = jax.random.normal(key, (100, 3)) * 0.2  # not tiny
 
-    R2 = shift(R, dR, gamma=gamma, t=0.0)
-    dR_meas = disp(R2, R, gamma=gamma, t=0.0)
+    R2 = shift(R, dR, gamma=gamma)
+    dR_meas = disp(R2, R, gamma=gamma)
 
     np.testing.assert_allclose(jnp.linalg.norm(dR_meas, axis=1),
                                jnp.linalg.norm(dR, axis=1),
@@ -423,23 +393,23 @@ def test_shift_displacement_consistency_finite_steps():
 def test_remap_boundary_continuity():
     # When remap wraps gamma at ±0.5, results are continuous only if
     # fractional coordinates are remapped to keep real positions fixed.
-    B = make_box(3.0, 2.0, 4.0)
+    B = make_box(3.0, 3.0, 4.0)
     dispR, _, box_of = space.shearing(B, fractional_coordinates=True, remap=True)
-    key = jax.random.PRNGKey(7)
-    Ra = jax.random.uniform(key, (50, 3))
-    Rb = jax.random.uniform(key, (50, 3))
+    key_a, key_b = jax.random.split(jax.random.PRNGKey(7))
+    Ra = jax.random.uniform(key_a, (50, 3))
+    Rb = Ra + 0.05 * jax.random.normal(key_b, (50, 3))   # nearby pairs
     eps = 1e-6
     gamma_before = 0.5 - eps
     gamma_after = -0.5 + eps
-    H_before = box_of(gamma=gamma_before, t=0.0)
-    H_after = box_of(gamma=gamma_after, t=0.0)
+    H_before = box_of(gamma=gamma_before)
+    H_after = box_of(gamma=gamma_after)
 
-    d1 = dispR(Ra, Rb, gamma=gamma_before, t=0.0)
+    d1 = dispR(Ra, Rb, gamma=gamma_before)
 
     # Remap fractional coordinates so real positions are unchanged across the flip.
     Ra_remap = space.remap_fractional_positions(Ra, H_before, H_after)
     Rb_remap = space.remap_fractional_positions(Rb, H_before, H_after)
-    d2 = dispR(Ra_remap, Rb_remap, gamma=gamma_after, t=0.0)
+    d2 = dispR(Ra_remap, Rb_remap, gamma=gamma_after)
 
     np.testing.assert_allclose(d1, d2, atol=1e-5, rtol=1e-5)
 
@@ -450,7 +420,7 @@ def test_autodiff_gradients_match_geometry():
     disp, _, _ = space.shearing(B, fractional_coordinates=True)
 
     def f(Ra, Rb):
-        d = disp(Ra, Rb, gamma=gamma, t=0.0)
+        d = disp(Ra, Rb, gamma=gamma)
         return jnp.sum(d * d)
 
     Ra = jnp.array([0.2, 0.7, 0.1])
@@ -458,7 +428,7 @@ def test_autodiff_gradients_match_geometry():
 
     gRa = jax.grad(lambda a: f(a, Rb))(Ra)
     gRb = jax.grad(lambda b: f(Ra, b))(Rb)
-    d = disp(Ra, Rb, gamma=gamma, t=0.0)
+    d = disp(Ra, Rb, gamma=gamma)
 
     np.testing.assert_allclose(gRa,  2.0 * d, atol=1e-6, rtol=1e-6)
     np.testing.assert_allclose(gRb, -2.0 * d, atol=1e-6, rtol=1e-6)
@@ -467,13 +437,13 @@ def test_malformed_boxes_rejected():
     # Ly must be positive; non-UT shapes should be rejected (if your code enforces it).
     # Adjust these asserts depending on how strict your constructor is.
     with pytest.raises(Exception):
-        space.shearing(jnp.diag(jnp.array([3.0, 0.0, 4.0], dtype=jnp.float32)), shear_schedule=lambda t: 0.1 * t)
+        space.shearing(jnp.diag(jnp.array([3.0, 0.0, 4.0], dtype=jnp.float32)))
         
 def test_matches_periodic_general_at_fixed_gamma():
     B = make_box(3.0, 2.0, 4.0)
     gamma = 0.37
     disp_s, _, box_of = space.shearing(B, fractional_coordinates=True)
-    H = box_of(gamma=gamma, t=0.0)
+    H = box_of(gamma=gamma)
 
     disp_pg, _ = space.periodic_general(H, fractional_coordinates=True)
 
@@ -481,7 +451,7 @@ def test_matches_periodic_general_at_fixed_gamma():
     Ra = jax.random.uniform(key, (32, 3))
     Rb = jax.random.uniform(key, (32, 3))
 
-    d1 = disp_s(Ra, Rb, gamma=gamma, t=0.0)
+    d1 = disp_s(Ra, Rb, gamma=gamma)
     d2 = jax.vmap(disp_pg)(Ra, Rb)
     np.testing.assert_allclose(d1, d2, atol=1e-6)
 
@@ -500,7 +470,7 @@ def test_zero_shear_integration_consistency():
 
     # 10 steps
     for _ in range(10):
-        R = shift_s(R, dR, gamma=0.0, t=0.0)  # shearing space (gamma=0)
+        R = shift_s(R, dR, gamma=0.0)  # shearing space (gamma=0)
     R_s = R
 
     key2 = jax.random.PRNGKey(9)
@@ -523,7 +493,7 @@ def test_disp_grad_wrt_gamma_matches_analytic():
     gamma = 0.3
 
     def g(gam):
-        return disp(Ra, Rb, gamma=gam, t=0.0)
+        return disp(Ra, Rb, gamma=gam)
 
     J = jax.jacrev(g)(gamma)  # shape (3,)
     # analytic: dH/dγ has only (0,1)=Ly; d(Δf)=wrap(Ra-Rb) independent of γ
@@ -544,16 +514,16 @@ def test_cell_size_too_small_flag_on_more_skewed_box():
     B = make_box(6.0, 2.0, 4.0)   # ample sizes
     rc, skin = 1.0, 0.4
     disp, _, box_of = space.shearing(B, fractional_coordinates=True)
-    neighbor_fn = partition.neighbor_list(disp, box=box_of(gamma=0.0, t=0.0),
+    neighbor_fn = partition.neighbor_list(disp, box=box_of(gamma=0.0),
                                           r_cutoff=rc, dr_threshold=skin/2,
                                           fractional_coordinates=True)
     key = jax.random.PRNGKey(0)
     R = jax.random.uniform(key, (128, 3))
-    nbrs = neighbor_fn(R, box=box_of(gamma=0.0, t=0.0))
+    nbrs = neighbor_fn(R, box=box_of(gamma=0.0))
     # Jump to larger |gamma| to reduce nx
-    nbrs2 = neighbor_fn(R, nbrs, box=box_of(gamma=0.49, t=0.0))
+    nbrs2 = neighbor_fn(R, nbrs, box=box_of(gamma=0.49))
     flag = bool(np.asarray(nbrs2.cell_size_too_small != 0).item())
-    assert flag or np.allclose(nbrs2.box_at_build, box_of(gamma=0.49, t=0.0))
+    assert flag or np.allclose(nbrs2.box_at_build, box_of(gamma=0.49))
 
 
 # --- Metric-specific tests for shearing --------------------------------------
@@ -565,8 +535,7 @@ def test_zero_shear_metric_matches_periodic_general_metric(fractional):
     disp_s, _, _ = space.shearing(B, fractional_coordinates=fractional)
     disp_pg, _ = space.periodic_general(B, fractional_coordinates=fractional)
 
-    t_test = 1.234  # arbitrary; shear_schedule=lambda t: 0 * t so gamma=0 regardless of t
-    disp_s_t = lambda a, b: disp_s(a, b, t=t_test)
+    disp_s_t = lambda a, b: disp_s(a, b, gamma=0.0)
     metric_s = space.metric(disp_s_t)
     metric_pg = space.metric(disp_pg)
 
@@ -594,16 +563,14 @@ def test_neighbor_list_remains_correct_over_long_shearing():
     the neighbor pairs match a brute-force search using the current metric.
     Remapping keeps the tilt bounded, avoiding pathological cell sizes.
     """
-    B = make_box(3.0, 2.0, 4.0)
+    B = make_box(3.0, 3.0, 4.0)
     rc, skin = 0.9, 0.4
     dr_threshold = skin / 2
-    gamma_dot = 10  # shear rate per unit time
-    dt = 0.75         # time step (fractional units)
-    steps = 100        # total time ~ 18.0 -> many wraps under remap
+    steps = 100        # strain 7.5 per step -> a flip every step
+    sched = space.integer_shear_schedule(10, '0.75')
 
     # Fractional coordinates with remap=True for stability of the cell list
-    disp, _, box_of = space.shearing(B, shear_schedule=lambda t: gamma_dot * t,
-                                     fractional_coordinates=True,
+    disp, _, box_of = space.shearing(B, fractional_coordinates=True,
                                      remap=True)
 
     key = jax.random.PRNGKey(2024)
@@ -612,67 +579,66 @@ def test_neighbor_list_remains_correct_over_long_shearing():
     fmt = getattr(partition, "OrderedSparse", None) or partition.Dense
     neighbor_fn = cast(partition.NeighborListFns, partition.neighbor_list(
         disp,
-        box=box_of(t=0.0),
+        box=box_of(**sched.shear_kwargs(0)),
         r_cutoff=rc,
         dr_threshold=dr_threshold,
         fractional_coordinates=True,
         format=fmt,
     ))
 
-    nl = neighbor_fn(R, box=box_of(t=0.0))
+    nl = neighbor_fn(R, box=box_of(**sched.shear_kwargs(0)))
 
-    # March forward in time; at each step, update with the latest box and
-    # validate against brute force under that box (i.e., current gamma(t)).
-    t = 0.0  # Initialize t for the final validation
+    # March forward; at each step, update with the latest box and validate
+    # against brute force under that box (the current reduced tilt).
     for k in range(1, steps + 1):
-        t = float(k * dt)
-        Ht = box_of(t=t)
-        nl = neighbor_fn(R, nl, box=Ht)
+        nl = neighbor_fn(R, nl, box=box_of(**sched.shear_kwargs(k)))
+    gamma = float(sched(steps)[1])
 
     # Compare undirected pairs as sets
-    nl_pairs = _pairs_from_nl(nl, disp_fn=lambda a, b, **kw: disp(a, b, **kw), 
-                             positions=R, r_cutoff=rc, t=t)
+    nl_pairs = _pairs_from_nl(nl, disp_fn=lambda a, b, **kw: disp(a, b, **kw),
+                             positions=R, r_cutoff=rc, gamma=gamma)
     nl_set = set(map(tuple, np.asarray(nl_pairs)))
 
     # Get brute-force pairs at physics cutoff
     bf_rc = _bruteforce_pairs(lambda a, b, **kw: disp(a, b, **kw),
-                   np.asarray(R), t=t, r_cutoff=rc)
+                   np.asarray(R), gamma=gamma, r_cutoff=rc)
     bf_rc_set = set(map(tuple, np.asarray(bf_rc)))
-    
+
     # With proper distance filtering, neighbor list pairs should exactly match brute force
-    assert nl_set == bf_rc_set, f"NL pairs {nl_set} do not match BF pairs {bf_rc_set} at t={t}"
+    assert nl_set == bf_rc_set, f"NL pairs {nl_set} do not match BF pairs {bf_rc_set} at gamma={gamma}"
     
 
 def test_neighbor_list_internal_remap_fractional():
     """Neighbor list stays correct if caller remaps fractional positions at wraps."""
-    Lx, Ly, Lz = 3.0, 2.0, 4.0
+    Lx, Ly, Lz = 3.0, 3.0, 4.0
     B = make_box(Lx, Ly, Lz)
-    disp, _, box_of = space.shearing(B, shear_schedule=lambda t: 1.0 * t, fractional_coordinates=True, remap=True)
+    disp, _, box_of = space.shearing(B, fractional_coordinates=True, remap=True)
 
     # Two particles near contact in real space, represented fractionally.
     Rf = jnp.array([[0.1, 0.49, 0.2],
                     [0.12, 0.51, 0.2]], dtype=jnp.float32)
     rcut = 0.5
 
-    nbr_fns = partition.neighbor_list(disp, box=box_of(t=0.0),
+    nbr_fns = partition.neighbor_list(disp, box=box_of(gamma=0.0),
                                       r_cutoff=rcut, dr_threshold=0.1,
                                       fractional_coordinates=True,
                                       format=partition.OrderedSparse,
                                       mask_self=True)
 
-    nl = nbr_fns.allocate(Rf, box=box_of(t=0.0))
-    # Jump across a wrap in gamma; remap positions explicitly to keep real coords fixed.
-    t_before = 0.49
-    t_after  = 0.51
-    H_before = box_of(t=t_before)
-    H_after = box_of(t=t_after)
+    nl = nbr_fns.allocate(Rf, box=box_of(gamma=0.0))
+    # Jump across a wrap in gamma (0.51 is reduced to -0.49); remap positions
+    # explicitly to keep real coords fixed.
+    g_before = 0.49
+    g_after  = 0.51
+    H_before = box_of(gamma=g_before)
+    H_after = box_of(gamma=g_after)
     nl = nbr_fns.update(Rf, nl, box=H_before)
     Rf_after = space.remap_fractional_positions(Rf, H_before, H_after)
     nl = nbr_fns.update(Rf_after, nl, box=H_after, box_prev=H_before)
 
-    # Extract pairs within rcut and compare to brute-force under box_of(t_after)
+    # Extract pairs within rcut and compare to brute-force under H_after
     pairs_nl = _pairs_from_nl(nl, disp_fn=disp, positions=Rf_after, r_cutoff=rcut, box=H_after)
-    pairs_bf = _bruteforce_pairs(disp, Rf_after, t=t_after, r_cutoff=rcut)
+    pairs_bf = _bruteforce_pairs(disp, Rf_after, gamma=g_after, r_cutoff=rcut)
     np.testing.assert_array_equal(pairs_nl, pairs_bf)
 
 
@@ -690,7 +656,7 @@ def test_remap_invariance_energy_and_forces(fractional, use_remap):
     box, which leaves minimum-image displacements invariant.
     """
     # Base box and displacement
-    B = make_box(3.0, 2.0, 4.0)
+    B = make_box(3.0, 3.0, 4.0)
     disp, _, box_of = space.shearing(B, 
                                      fractional_coordinates=fractional,
                                      remap=use_remap)
@@ -706,7 +672,7 @@ def test_remap_invariance_energy_and_forces(fractional, use_remap):
         # Create fractional first, then map to real using some reference γ0
         Rf = jax.random.uniform(key, (N, dim))
         gamma0 = 0.37
-        H0 = box_of(gamma=gamma0, t=0.0)
+        H0 = box_of(gamma=gamma0)
         R = space.transform(H0, Rf)
 
     # Use *all* pairs so results are independent of any cutoff-induced changes
@@ -752,7 +718,7 @@ def test_energy_continuity_across_flip_with_jitted_update():
     both the previous and current boxes, then compute energy at the same t.
     """
     # Base orthorhombic box (dimensionless units)
-    Lx, Ly, Lz = 7.0, 5.0, 6.0
+    Lx, Ly, Lz = 7.0, 7.0, 6.0
     B = jnp.diag(jnp.array([Lx, Ly, Lz], dtype=jnp.float32))
 
     # Fractional coordinates + remap=True to enable tilt flips
@@ -782,18 +748,19 @@ def test_energy_continuity_across_flip_with_jitted_update():
     fmt = getattr(partition, 'OrderedSparse', None) or partition.Dense
     neighbor_fns = partition.neighbor_list(
         disp,
-        box=box_of(t=0.0),
+        box=box_of(gamma=0.0),
         r_cutoff=rc_nl,
         dr_threshold=skin / 2,
         fractional_coordinates=True,
         format=fmt,
     )
 
-    # Times straddling a flip (gamma wraps at ±0.5). Choose just-below and just-above.
-    t_minus = 0.499
-    t_plus  = 0.501
-    Hm = box_of(t=t_minus)
-    Hp = box_of(t=t_plus)
+    # Tilts straddling a flip (gamma wraps at +-0.5): 0.5 + 5e-7 is reduced to
+    # -0.5 + 5e-7. Positions keep their real coordinates, so the physical
+    # strain changes by only 1e-6.
+    Hm = box_of(gamma=0.5 - 5e-7)
+    Hp = box_of(gamma=0.5 + 5e-7)
+    assert float(Hp[0, 1]) < 0.0 < float(Hm[0, 1])  # a real flip
 
     # Remap fractional positions so real coordinates are unchanged across the flip.
     R_remap = space.remap_fractional_positions(R, Hm, Hp)
@@ -808,13 +775,13 @@ def test_energy_continuity_across_flip_with_jitted_update():
 
     nl2 = update_across_flip(R_remap, nl, Hm, Hp)
 
-    # Energies just before and after the flip must match to numerical tolerance
+    # Energies just before and after the flip must match (the strain moved by
+    # 1e-6, and the energy with it by at most ~1e-6).
     E_minus = energy_fn(R, neighbor=nl,  box=Hm)
     E_plus  = energy_fn(R_remap, neighbor=nl2, box=Hp)
 
     diff = jnp.abs(E_plus - E_minus)
-    # Tight tolerance: energies should be identical up to roundoff
-    assert float(diff) < 1e-8, f"Energy changed across flip: |ΔE|={float(diff)}"
+    assert float(diff) < 1e-5, f"Energy changed across flip: |ΔE|={float(diff)}"
 
     # Cross-check: brute-force energy over all pairs at t_minus and t_plus
     # Ensure this equals the neighbor-list energies (within tolerance)
@@ -832,7 +799,7 @@ def test_energy_continuity_across_flip_with_jitted_update():
     E_bf_minus = brute_force_energy(R, Hm)
     E_bf_plus  = brute_force_energy(R_remap, Hp)
 
-    assert float(jnp.abs(E_bf_plus - E_bf_minus)) < 1e-8
+    assert float(jnp.abs(E_bf_plus - E_bf_minus)) < 1e-5
     assert float(jnp.abs(E_minus - E_bf_minus)) < 1e-9
     assert float(jnp.abs(E_plus  - E_bf_plus )) < 1e-9
     
@@ -893,7 +860,7 @@ def _bruteforce_pairs_box(R, disp_fn, H, r_cut):
 @pytest.mark.parametrize("dim", [2, 3])
 def test_neighbor_pairs_stable_across_remap_flip(dim):
     # Box lengths
-    L = jnp.array([10.0, 9.0] + ([8.0] if dim == 3 else []))
+    L = jnp.array([10.0, 10.0] + ([8.0] if dim == 3 else []))
     disp, _, box_of = space.shearing(L, fractional_coordinates=True, remap=True)
 
     key = jax.random.PRNGKey(0)
@@ -901,19 +868,24 @@ def test_neighbor_pairs_stable_across_remap_flip(dim):
 
     r_cut = 0.25
     skin = 0.10
-    H1 = box_of(t=0.499)
-    H2 = box_of(t=0.501)
+    H1 = box_of(gamma=0.5 - 5e-7)
+    H2 = box_of(gamma=0.5 + 5e-7)  # reduced to -0.5 + 5e-7: a flip
+    assert float(H2[0, 1]) < 0.0 < float(H1[0, 1])
 
     nl_fns = partition.neighbor_list(
             disp, H1, r_cut, dr_threshold=skin, fractional_coordinates=True,
+            capacity_multiplier=2.0,
             format=partition.NeighborListFormat.OrderedSparse)
     nl = nl_fns.allocate(R, box=H1)
-    nl2 = nl_fns.update(R, nl, box=H2)
+    # Keep real positions across the flip, as the integrators do.
+    R2 = space.remap_fractional_positions(R, H1, H2)
+    nl2 = nl_fns.update(R2, nl, box=H2)
+    assert not bool(nl2.did_buffer_overflow)
 
     pairs_nl1 = _pairs_from_sparse_nl(nl)
     pairs_nl2 = _pairs_from_sparse_nl(nl2)
     pairs_bf1 = _bruteforce_pairs_box(R, disp, H1, r_cut + skin)
-    pairs_bf2 = _bruteforce_pairs_box(R, disp, H2, r_cut + skin)
+    pairs_bf2 = _bruteforce_pairs_box(R2, disp, H2, r_cut + skin)
 
     assert pairs_nl1 == pairs_bf1
     assert pairs_nl2 == pairs_bf2

@@ -444,34 +444,14 @@ def _shear_planes_for_dim(dim: int) -> Tuple[str, ...]:
   return ('xy',) if dim == 2 else ('xy', 'xz', 'yz')
 
 
-@dataclass
-class ShearSchedule:
-  planes: Tuple[str, ...]
-  fn_map: Dict[str, Callable[[Array], Array]]
-
-
-def _canonicalize_shear_schedule(schedule, planes: Tuple[str, ...]) -> ShearSchedule:
-  """Normalize a user-provided shear schedule into a per-plane callable map."""
-  if schedule is None:
-    return ShearSchedule(planes=planes, fn_map={})
-  if callable(schedule):
-    return ShearSchedule(planes=planes, fn_map={'xy': schedule})
-  if isinstance(schedule, dict):
-    fn_map = {k: v for k, v in schedule.items() if k in planes and v is not None}
-    return ShearSchedule(planes=planes, fn_map=fn_map)
-  raise ValueError("shear_schedule must be a callable or a dict mapping planes to callables.")
-
-
-def _compute_gammas(schedule: ShearSchedule,
+def _compute_gammas(planes: Tuple[str, ...],
                     *,
-                    t=None,
                     gamma=None,
                     gamma_xy=None,
                     gamma_xz=None,
                     gamma_yz=None,
                     remap: bool = False) -> Dict[str, Array]:
-  """Return instantaneous shear values per plane with overrides and wrapping."""
-  planes = schedule.planes
+  """Tilt per shear plane from the box kwargs (absent planes: no tilt)."""
   g = {}
 
   def _as_float_array(value):
@@ -479,44 +459,24 @@ def _compute_gammas(schedule: ShearSchedule,
     dtype = jnp.result_type(arr, f32)
     return arr.astype(dtype)
 
-  def _reduce_gamma(value):
-    gamma_arr = _as_float_array(value)
-    half = jnp.asarray(0.5, dtype=gamma_arr.dtype)
-    return gamma_arr - jnp.floor(gamma_arr + half)
-
   if gamma is not None:
     if isinstance(gamma, dict):
       for k in planes:
         if k in gamma:
           g[k] = _as_float_array(gamma[k])
-    else:
-      if 'xy' in planes:
-        g['xy'] = _as_float_array(gamma)
+    elif 'xy' in planes:
+      g['xy'] = _as_float_array(gamma)
 
   for k, val in (('xy', gamma_xy), ('xz', gamma_xz), ('yz', gamma_yz)):
     if val is not None and k in planes:
       g[k] = _as_float_array(val)
 
-  missing = [k for k in planes if k not in g]
-  if missing:
-    if t is None:
-      raise ValueError("Either gamma/gamma_* or t must be provided.")
-    t_val = _as_float_array(t)
-    for k in missing:
-      fn = schedule.fn_map.get(k, None)
-      g[k] = (
-        _as_float_array(fn(t_val))
-        if fn is not None
-        else jnp.zeros((), dtype=t_val.dtype)
-      )
-  elif remap:
-    # No missing planes and remap requested: early return after wrapping.
-    return {k: _reduce_gamma(v) for k, v in g.items()}
-
   if remap:
-    g = {k: _reduce_gamma(v) for k, v in g.items()}
+    g = {k: v - jnp.floor(v + jnp.asarray(0.5, dtype=v.dtype))
+         for k, v in g.items()}
   return g
 # --------------------------------------
+
 
 def shear_remap_fractional_positions(R: Array,
                                      m_xy,
@@ -608,18 +568,18 @@ class IntegerShearSchedule:
     n_k = p k - q m_k  in [-q/2, q/2),
     r_k = float32(n_k) / float32(q)  (reduced tilt, correctly rounded),
 
-  so `gamma_k = m_k + r_k` with `r_k` in `[-1/2, 1/2)`. Every consumer that
-  calls this schedule gets the same `m_k` (bitwise, in any compiled context),
-  so the box flip and the position remap cannot disagree, which they can when
-  each computes `floor(rate * t + 1/2)` from a float32 time. The flip happens
+  so `gamma_k = m_k + r_k` with `r_k` in `[-1/2, 1/2)`, exactly and bitwise
+  the same in any compiled context, with no float time: the strain has no
+  rounding error at any total strain, and the rate is exact. The flip happens
   when `gamma` reaches `j + 1/2`; at that exact tie `r_k = -1/2` is replaced by
   the next float32 towards zero, `-0.49999997`, so `r_k` stays strictly inside
   `(-1/2, 1/2)`. Only the xy plane is sheared (`xz`, `yz` stay zero).
 
-  Call the schedule with the integrator's local step counter `state.step`:
-  `m, r = schedule(step)` evaluates global step `k = step0 + step`. A restarted
-  run is given `step0 = ` the global step stored in its checkpoint, so it
-  continues the same integer sequence.
+  Pass it as the shear schedule of a shear integrator (`shear_vector_schedule=`
+  or `shear_schedule=`). Called with the integrator's local step counter
+  `state.step`, `m, r = schedule(step)` evaluates global step
+  `k = step0 + step`. A restarted run is given `step0 = ` the global step
+  stored in its checkpoint, so it continues the same integer sequence.
 
   Attributes:
     rate: Shear rate (exact rational; for a = kT = D0 = 1 this is Pe).
@@ -688,7 +648,7 @@ class IntegerShearSchedule:
     """Box keyword arguments of `shearing` at local `step` (reduced tilt).
 
     `box_of(**schedule.shear_kwargs(step))` is the integrators' box at that
-    step; never use `box_of(t=...)` with this schedule.
+    step.
     """
     _, r = self(step)
     if dim >= 3:
@@ -767,65 +727,92 @@ def integer_shear_schedule(rate, dt, step0: int = 0,
                               max_step=limit)
 
 
+def _check_lees_edwards_aspect(base, remap: bool, name: str):
+  """Lees-Edwards flips are lattice translations only if Lx == Ly.
+
+  A flip changes the xy tilt `H[0, 1] = gamma Ly` by `Ly` and the fractional
+  positions by `s_x -> s_x + s_y`, which shifts real x by `s_y Lx`; the two
+  agree only for `Lx == Ly`. (Likewise xz flips need `Lz == Lx` and yz flips
+  `Lz == Ly`.) For `Lx != Ly` every flip would silently change the system.
+  """
+  if not remap:
+    return
+  Lx, Ly = float(base[0, 0]), float(base[1, 1])
+  if abs(Lx - Ly) > 1e-6 * max(abs(Lx), abs(Ly)):
+    raise ValueError(
+        f'{name}: Lees-Edwards remapping needs Lx == Ly (got Lx = {Lx}, '
+        f'Ly = {Ly}). A flip changes the tilt H[0, 1] = gamma Ly by Ly, which '
+        f'is a lattice translation only when Ly == Lx; otherwise each flip '
+        f'changes the system. Use a box with Lx == Ly, or remap=False.')
+
+
 def shearing(box: Box,
-             shear_schedule: Optional[Union[Callable[[Array], Array], dict]] = None,
+             shear_schedule=None,
              fractional_coordinates: bool = True,
              remap: bool = False,
              keep_base_xy: bool = True):
   """
-  Time-dependent shear-periodic boundary conditions in 2D/3D.
+  Shear-periodic (Lees-Edwards) boundary conditions in 2D/3D.
 
-  Provide either a single function (applied to 'xy') or a dict
-  `{'xy': f_xy, 'xz': f_xz, 'yz': f_yz}`. For each plane `(i, j)` present,
-  `H[i, j] = (keep? H[i, j] : 0) + gamma_ij(t) * H[j, j]`.
+  The box is set by the tilts passed to `displacement`, `shift` and `box_of`
+  at every call: for each plane `(i, j)` given,
+  `H[i, j] = (keep_base_xy ? base[i, j] : 0) + gamma_ij * base[j, j]`.
+  Unspecified planes have zero tilt. The shear protocol belongs to the shear
+  integrators (`simulate.rpy_with_shear` etc.), which carry the tilt in their
+  state: `simulate.shear_box(box_of, state)` is the box of a state.
 
   Args:
     box: Base box (scalar, vector, or upper-triangular matrix).
-    shear_schedule: Function or dict of functions of time returning shear strain.
+    shear_schedule: Must be None. A time schedule here was a second,
+      independent computation of the Lees-Edwards flips, which could disagree
+      with the integrator's at a half-integer strain; pass the protocol to the
+      integrator instead.
     fractional_coordinates: If True, positions live in [0,1)^d and displacements
       are REAL; if False, positions and displacements are REAL.
-    remap: If True, wrap gamma into [-0.5, 0.5) to keep the box conditioned
-      (requires remapping fractional coords when the basis flips).
+    remap: If True, wrap each given tilt into [-0.5, 0.5) (a no-op for the
+      reduced tilts the integrators pass). Requires Lx == Ly: only then is a
+      flip of the xy tilt by 1 a lattice translation (xz and yz flips likewise
+      need Lz == Lx and Lz == Ly).
     keep_base_xy: If True, preserve existing off-diagonals of the base box.
 
-  kwargs for displacement/shift/box_fn:
-    - t: time (float) used with shear_schedule.
-    - gamma or gamma_xy/gamma_xz/gamma_yz: overrides that skip the schedule.
-    - box: optional physical box override (scalar/vector/matrix).
+  kwargs for displacement/shift/box_of:
+    - gamma (xy, or a dict of planes) or gamma_xy/gamma_xz/gamma_yz: tilts.
+    - box: physical box override (scalar/vector/matrix), used as is.
+    Planes without a tilt are unsheared. There is no time schedule (a float
+    time cannot say on which side of a Lees-Edwards flip a step lies): a `t=`
+    kwarg is ignored, so `box_of(t=...)` is the unsheared base box.
 
-  Examples:
-    shearing(box, shear_schedule=lambda t: rate * t)              # simple xy
-    shearing(box, shear_schedule={'xy': f_xy, 'xz': f_xz})        # multi-plane
-
-  For long steady-shear runs in float32 use `integer_shear_schedule` instead
-  of a float schedule: build the space with `shear_schedule=None`, pass the
-  schedule to the integrator (`strain_schedule=`), and get boxes from
-  `box_of(**schedule.shear_kwargs(step))`, never from `box_of(t=...)`.
-  Different compiled code paths can round `rate * t` differently, and near a
-  half-integer strain they then disagree on whether the reduced box flipped.
+  Example:
+    disp, shift, box_of = shearing(L, remap=True)
+    init_fn, apply_fn = simulate.rpy_with_shear(
+        (disp, shift, box_of), energy_fn, dt, kT, a=1.0, eta=eta,
+        shear_vector_schedule=lambda t: (g0 * jnp.sin(w * t), 0.0 * t, 0.0 * t))
+    box = simulate.shear_box(box_of, state)
   """
+  if shear_schedule is not None:
+    raise TypeError(
+        'shearing: shear_schedule was removed. Pass the shear protocol to the '
+        'integrator (shear_vector_schedule= or shear_schedule=) and take the '
+        'box of a state from simulate.shear_box(box_of, state).')
 
   base = _canonical_box_matrix(box)
   dim = base.shape[0]
   planes = _shear_planes_for_dim(dim)
-  schedule = _canonicalize_shear_schedule(shear_schedule, planes)
-
-  used_planes = set(schedule.fn_map.keys())
-  if 'xy' in used_planes and base[1, 1] <= 0.0:
+  if base[1, 1] <= 0.0:
     raise ValueError("shearing requires positive length along y (base[1,1] > 0).")
-  if dim >= 3 and any(p in used_planes for p in ('xz', 'yz')) and base[2, 2] <= 0.0:
-    raise ValueError("shearing requires positive length along z (base[2,2] > 0) for xz/yz planes.")
+  if dim >= 3 and base[2, 2] <= 0.0:
+    raise ValueError("shearing requires positive length along z (base[2,2] > 0).")
+  _check_lees_edwards_aspect(base, remap, 'shearing')
 
   if not fractional_coordinates:
     print("Warning: shearing with fractional_coordinates=False is not tested much.")
 
   def _box_of(**kwargs) -> Box:
-    """Current sheared box from base parameters and schedule/overrides."""
+    """Sheared box from the base box and the tilt kwargs."""
     b = _canonical_box_matrix(kwargs.get('box', base))
     b = b.astype(jnp.result_type(b, f32))
     gammas = _compute_gammas(
-        schedule,
-        t=kwargs.get('t', None),
+        planes,
         gamma=kwargs.get('gamma', None),
         gamma_xy=kwargs.get('gamma_xy', None),
         gamma_xz=kwargs.get('gamma_xz', None),
@@ -874,7 +861,7 @@ def shearing(box: Box,
 
     return shift_pg(R, dR, box=H, **kwargs_no_box) #type: ignore
 
-  # Return the usual (displacement, shift), plus a helper to get the box at time t.
+  # Return the usual (displacement, shift), plus the box from the tilt kwargs.
   return displacement_fn, shift_fn, _box_of
 
 

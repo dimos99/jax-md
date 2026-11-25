@@ -48,20 +48,19 @@ def build_simulation(args):
   lattice = grid.reshape(-1, 3)[:args.n] / side
   R0 = (lattice + 0.02 * jax.random.normal(pos_key, (args.n, 3))) % 1.0
 
-  # Simple-shear schedule gamma_xy(t) = gamma_dot * t in the xy plane.
-  # `remap=True` keeps the deformed box well conditioned; the integrator
-  # applies the matching fractional-coordinate remap each step.
-  scalar_schedule = lambda t: args.gamma_dot * t
+  # Lees-Edwards geometry. `remap=True` keeps the deformed box well
+  # conditioned; the box at each step is set by the integrator, which carries
+  # the reduced tilt and the flip count in its state.
   displacement, shift, box_of = space.shearing(
-      base_box, shear_schedule=scalar_schedule,
-      fractional_coordinates=True, remap=True)
+      base_box, fractional_coordinates=True, remap=True)
 
   # Any jax_md pair potential works; soft spheres give a repulsive suspension.
   energy_fn = energy.soft_sphere_pair(
       displacement, sigma=args.sigma, epsilon=args.epsilon)
 
-  # The integrator drives strain reduction from the *vector* schedule
-  # (gamma_xy, gamma_xz, gamma_yz).
+  # The shear protocol (gamma_xy, gamma_xz, gamma_yz)(t): steady shear here;
+  # any function of t works (e.g. g0 * jnp.sin(w * t) for oscillatory shear).
+  # For steady shear, space.integer_shear_schedule(gamma_dot, dt) is exact.
   shear_vector_schedule = lambda t: (args.gamma_dot * t, 0.0 * t, 0.0 * t)
 
   # `xi=None` (the default) lets the integrator size the Ewald split and grid
@@ -152,12 +151,15 @@ def main():
           "hydro.run_brownian_chunked for automatic replay.")
 
     t = float(state.time)
-    gamma_xy = args.gamma_dot * t                 # total (unreduced) strain
-    reduced = gamma_xy - jnp.floor(gamma_xy + 0.5)  # remapped into [-0.5, 0.5)
-    # The reduced strain must stay bounded -- this is what the Lees-Edwards
-    # remap inside the integrator guarantees (and what keeps the neighbor
-    # list cell size valid over long runs).
-    assert -0.5 <= float(reduced) < 0.5
+    # The integrator's flip count and reduced tilt; their sum is the total
+    # strain of the box. Never recompute floor(gamma + 1/2) here: at a
+    # half-integer strain it can disagree with the integrator.
+    reduced = float(state.shear_tilt[0])
+    gamma_xy = int(state.shear_flip[0]) + reduced
+    # The reduced strain stays bounded -- this is what the Lees-Edwards remap
+    # inside the integrator guarantees (and what keeps the neighbor list cell
+    # size valid over long runs).
+    assert -0.5 <= reduced < 0.5
     sigma = hydrodynamic_stress(state, volume)
     print(f"  {done:6d} {t:9.4f} {gamma_xy:10.4f} {float(reduced):10.4f} "
           f"{float(sigma[0, 1]):12.4e}")

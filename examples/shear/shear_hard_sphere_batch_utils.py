@@ -329,6 +329,8 @@ def _stack_hs_states(states):
     integrator_position=jnp.stack(
       [state.integrator_position for state in states], axis=0
     ),
+    shear_flip=jnp.stack([state.shear_flip for state in states], axis=0),
+    shear_tilt=jnp.stack([state.shear_tilt for state in states], axis=0),
   )
 
 

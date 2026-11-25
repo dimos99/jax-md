@@ -21,38 +21,6 @@ def _box_size_from_phi(n_particles: int, radius: float, phi: float, dim: int = 3
     return float(volume ** (1.0 / 3.0))
   raise ValueError(f'Unsupported dim={dim}; RPY currently expects 3D.')
 
-def _build_unwrapped_xy_box_fn(base_box: np.ndarray, shear_rate: float):
-  """Returns H(t) with unwrapped gamma(t)=shear_rate*t in xy for dump output."""
-  base_arr = np.asarray(base_box, dtype=float)
-  if base_arr.ndim == 1:
-    base_arr = np.diag(base_arr)
-
-  def _box_fn(t: float = 0.0):
-    gamma_xy = float(shear_rate) * float(t)
-    h = np.array(base_arr, copy=True)
-    h[0, 1] = base_arr[0, 1] + gamma_xy * base_arr[1, 1]
-    return h
-
-  return _box_fn
-
-def _build_reduced_xy_box_fn(base_box: np.ndarray, shear_rate: float):
-  """Returns H(t) with remapped gamma in [-0.5, 0.5) for dump box output."""
-  base_arr = np.asarray(base_box, dtype=float)
-  if base_arr.ndim == 1:
-    base_arr = np.diag(base_arr)
-
-  def _box_fn(t: float = 0.0):
-    gamma_xy = float(shear_rate) * float(t)
-    gamma_xy = gamma_xy - math.floor(gamma_xy + 0.5)
-    h = np.array(base_arr, copy=True)
-    h[0, 1] = base_arr[0, 1] + gamma_xy * base_arr[1, 1]
-    return h
-
-  return _box_fn
-
-_LAMMPS_FLOAT_RE = re.compile(r'^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?$')
-
-
 def _strip_inline_comment(line: str) -> str:
   if '#' not in line:
     return line

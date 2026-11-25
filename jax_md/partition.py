@@ -944,12 +944,13 @@ def neighbor_list(displacement_or_metric: DisplacementOrMetricFn,
       def _wrap_counts(H: Array) -> Array:
         if not util.is_array(H) or H.ndim != 2:
           return jnp.zeros((3,), dtype=i32)
+        # The tilt of plane (i, j) is H[i, j] / H[j, j] (`space.shearing`).
         n = H.shape[0]
-        Lx = H[0, 0]
-        Ly = H[1, 1] if n >= 2 else Lx
-        n_xy = jnp.where(n >= 2, jnp.floor(H[0, 1] / Lx + 0.5), 0.0)
-        n_xz = jnp.where(n >= 3, jnp.floor(H[0, 2] / Lx + 0.5), 0.0)
-        n_yz = jnp.where(n >= 3, jnp.floor(H[1, 2] / Ly + 0.5), 0.0)
+        Ly = H[1, 1] if n >= 2 else H[0, 0]
+        Lz = H[2, 2] if n >= 3 else Ly
+        n_xy = jnp.where(n >= 2, jnp.floor(H[0, 1] / Ly + 0.5), 0.0)
+        n_xz = jnp.where(n >= 3, jnp.floor(H[0, 2] / Lz + 0.5), 0.0)
+        n_yz = jnp.where(n >= 3, jnp.floor(H[1, 2] / Lz + 0.5), 0.0)
         return jnp.array([n_xy, n_xz, n_yz], dtype=i32)
       counts_old = _wrap_counts(neighbors.last_box)
       counts_new = _wrap_counts(H_new)

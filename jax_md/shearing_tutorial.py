@@ -867,7 +867,9 @@ def plot_particle_trajectories(positions: jnp.ndarray, box_fn: Callable,
     
     Args:
         positions: Array of particle positions over time. Shape (n_times, n_particles, ndim).
-        box_fn: Function that returns box matrix at given time.
+        box_fn: Function of time returning the box matrix, called as
+            `box_fn(times[j])` (e.g. `lambda t: box_of(**sched.shear_kwargs(
+            round(t / dt)))` for an `integer_shear_schedule`).
         times: Array of time values.
         every_n: Plot every n-th trajectory point.
         
@@ -897,7 +899,7 @@ def plot_particle_trajectories(positions: jnp.ndarray, box_fn: Callable,
     for i in range(n_particles):
         traj_real = []
         for j in range(0, len(positions), every_n):
-            H = box_fn(t=times[j])
+            H = box_fn(times[j])
             pos_real = space.transform(H, positions[j, i, :])
             traj_real.append(pos_real)
         traj_real = np.array(traj_real)
@@ -905,7 +907,7 @@ def plot_particle_trajectories(positions: jnp.ndarray, box_fn: Callable,
                 alpha=0.7, markersize=3, linewidth=1)
     
     # Draw final box
-    H_final = box_fn(t=times[-1])
+    H_final = box_fn(times[-1])
     plot_box_and_grid_2d(H_final, ax=ax2, title='Particle Trajectories (Real)', 
                         show_grid=True, box_color='blue')
     ax2.set_xlabel('x')

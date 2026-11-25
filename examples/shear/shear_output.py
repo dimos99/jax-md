@@ -261,22 +261,29 @@ class RunDumper:
       return np.diag(box)
     return box
 
-  def _estimate_shear_wrap_counts(self, t: float):
-    """Infer cumulative remap wrap counts from unwrapped strain gamma(t)."""
-    if not self.shear_remap:
-      return 0, 0, 0
-    gamma_xy = self.shear_rate * float(t)
-    n_xy = int(np.floor(gamma_xy + 0.5))
-    # This simulator only applies xy shear.
-    return n_xy, 0, 0
+  def _box_from_tilt(self, tilt) -> np.ndarray:
+    """Box with reduced tilts `(xy, xz, yz)` on the base box (`space.shearing`)."""
+    tilt = np.asarray(tilt, dtype=float).reshape(-1)
+    box = np.array(self.base_box, dtype=float, copy=True)
+    if self.dim >= 2:
+      box[0, 1] += tilt[0] * box[1, 1]
+    if self.dim >= 3:
+      box[0, 2] += tilt[1] * box[2, 2]
+      box[1, 2] += tilt[2] * box[2, 2]
+    return box
 
-  def _deremap_fractional(self, frac: np.ndarray, t: float) -> np.ndarray:
-    """Map remapped fractional coords back to unwrapped-lab fractional coords."""
+  def _deremap_fractional(self, frac: np.ndarray, flips) -> np.ndarray:
+    """Map remapped fractional coords back to unwrapped-lab fractional coords.
+
+    `flips` are the integrator's flip counts `state.shear_flip` of this frame;
+    they are never recomputed from the time, which can land on the other side
+    of a half-integer strain than the integrator did.
+    """
     out = np.asarray(frac, dtype=float).copy()
     if not self.shear_remap or out.size == 0:
       return out
 
-    n_xy, n_xz, n_yz = self._estimate_shear_wrap_counts(t)
+    n_xy, n_xz, n_yz = (int(v) for v in np.asarray(flips).reshape(-1)[:3])
     if self.dim >= 3:
       # Inverse of simulate._apply_fractional_shear_remap (3D):
       #   y' = y + myz*z
@@ -292,15 +299,6 @@ class RunDumper:
       y_r = out[:, 1]
       out[:, 0] = out[:, 0] - n_xy * y_r
     return out
-
-  def _unwrapped_box_matrix_at_time(self, t: float) -> np.ndarray:
-    """Returns the continuously deformed triclinic box with gamma(t)=shear_rate*t."""
-    base = np.asarray(self.base_box, dtype=float)
-    box_t = np.array(base, copy=True)
-    if self.dim >= 2:
-      gamma_xy = self.shear_rate * float(t)
-      box_t[0, 1] = float(base[0, 1]) + float(gamma_xy) * float(base[1, 1])
-    return box_t
 
   def _unwrap_fractional_continuously(self, frac: np.ndarray) -> np.ndarray:
     """Unwrap fractional trajectory over time by nearest-image continuity."""
@@ -324,7 +322,16 @@ class RunDumper:
     traj_positions=None,
     traj_steps=None,
     stress_components=None,
+    traj_shear_flips=None,
+    traj_shear_tilts=None,
   ):
+    """Writes stress rows and trajectory frames.
+
+    For a sheared run, `traj_shear_flips` and `traj_shear_tilts` are the
+    integrator's `state.shear_flip` and `state.shear_tilt` of each frame
+    (shape `(n_frames, 3)`): the written box and the de-remapped positions come
+    from them, so they always match the positions' basis.
+    """
     def _ordered_stress_components(s):
       s = np.asarray(s)
       if self.dim == 3:
@@ -386,11 +393,33 @@ class RunDumper:
         for t_i in traj_times
       ]
 
+    n_frames = len(traj_positions)
+    if traj_shear_flips is None:
+      if self.shear_remap and self.shear_rate != 0.0:
+        raise ValueError(
+          'RunDumper.dump: a sheared trajectory needs traj_shear_flips and '
+          'traj_shear_tilts (state.shear_flip, state.shear_tilt per frame).')
+      traj_shear_flips = np.zeros((n_frames, 3), dtype=np.int64)
+      traj_shear_tilts = None
+    traj_shear_flips = np.asarray(traj_shear_flips).reshape(n_frames, -1)
+    if traj_shear_tilts is not None:
+      traj_shear_tilts = np.asarray(traj_shear_tilts, dtype=float).reshape(
+        n_frames, -1)
+
     traj_lines = []
-    for (timestep, t), pos_frac in zip(traj_meta, traj_positions):
-      box_t = self._box_matrix_at_time(t)
+    for i_frame, ((timestep, t), pos_frac) in enumerate(
+        zip(traj_meta, traj_positions)):
+      flips = traj_shear_flips[i_frame]
+      if traj_shear_tilts is not None:
+        tilt = traj_shear_tilts[i_frame]
+        box_t = self._box_from_tilt(tilt)
+        unwrapped_box_t = self._box_from_tilt(
+          tilt + np.asarray(flips, dtype=float)[:len(tilt)])
+      else:
+        box_t = self._box_matrix_at_time(t)
+        unwrapped_box_t = box_t
       pos_frac = np.asarray(pos_frac, dtype=float)
-      pos_frac = self._deremap_fractional(pos_frac, t)
+      pos_frac = self._deremap_fractional(pos_frac, flips)
       pos_frac = self._unwrap_fractional_continuously(pos_frac)
       traj_lines.append('ITEM: TIMESTEP\n')
       traj_lines.append(f'{timestep}\n')
@@ -456,7 +485,6 @@ class RunDumper:
         traj_lines.append('ITEM: ATOMS id type x y z\n')
       else:
         traj_lines.append('ITEM: ATOMS id x y z\n')
-      unwrapped_box_t = self._unwrapped_box_matrix_at_time(float(t))
       for i, p in enumerate(pos_frac):
         atom_id = ids[i]
         p_real = np.asarray(unwrapped_box_t @ np.asarray(p), dtype=float)

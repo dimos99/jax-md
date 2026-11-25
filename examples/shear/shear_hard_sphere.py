@@ -26,7 +26,6 @@ from shear_hard_sphere_batch_utils import _stack_hs_states
 from shear_hard_sphere_batch_utils import _stack_neighbor_lists
 from shear_hard_sphere_batch_utils import resolve_batch_run_specs
 from shear_console import get_console
-from shear_init import _build_reduced_xy_box_fn
 from shear_output import RunDumper
 from shear_output import _to_jsonable
 from shear_output import write_lammps_data
@@ -38,8 +37,6 @@ from shear_prepare_utils import _resolve_potential_setup
 from shear_prepare_utils import _write_params_json
 from shear_runtime_utils import _allocate_probe_sized_neighbor
 from shear_runtime_utils import _check_interaction_neighbor_status
-from shear_time_utils import _predict_xy_remapped_positions_for_next_force
-from shear_time_utils import _state_next_time_from_step
 from shear_time_utils import _state_step
 from shear_time_utils import _state_time_from_step
 
@@ -396,40 +393,27 @@ def _build_run_kernels(
       collision_neighbor_in,
       interaction_neighbor_in,
     ):
-      next_time = _state_next_time_from_step(state_in, dt=dt, t0=shear_t0)
-      next_box = box_of(t=next_time)
-      pos_for_neighbor = _predict_xy_remapped_positions_for_next_force(
-        state_in, dt=dt, shear_rate=shear_rate, t0=shear_t0)
-      collision_neighbor_out = collision_neighbor_in.update(
-        pos_for_neighbor, box=next_box)
-      interaction_neighbor_out = interaction_neighbor_in.update(
-        pos_for_neighbor, box=next_box)
+      # The lists from the previous step hold the pairs of the current
+      # configuration (a Lees-Edwards flip inside apply_fn changes only the
+      # basis of the positions). Update them once, afterwards, with the box
+      # the integrator used; never predict a flip here.
       state_out = apply_fn(
         state_in,
-        neighbor=collision_neighbor_out,
-        interaction_neighbor=interaction_neighbor_out,
+        neighbor=collision_neighbor_in,
+        interaction_neighbor=interaction_neighbor_in,
       )
-      curr_time = _state_time_from_step(state_out, dt=dt, t0=shear_t0)
-      curr_box = box_of(t=curr_time)
-      collision_neighbor_out = collision_neighbor_out.update(
+      curr_box = simulate.shear_box(box_of, state_out)
+      collision_neighbor_out = collision_neighbor_in.update(
         state_out.position, box=curr_box)
-      interaction_neighbor_out = interaction_neighbor_out.update(
+      interaction_neighbor_out = interaction_neighbor_in.update(
         state_out.position, box=curr_box)
       return state_out, collision_neighbor_out, interaction_neighbor_out
   else:
     @jit
     def _run_one_step_without_pair_potential(state_in, collision_neighbor_in):
-      next_time = _state_next_time_from_step(state_in, dt=dt, t0=shear_t0)
-      next_box = box_of(t=next_time)
-      pos_for_neighbor = _predict_xy_remapped_positions_for_next_force(
-        state_in, dt=dt, shear_rate=shear_rate, t0=shear_t0)
+      state_out = apply_fn(state_in, neighbor=collision_neighbor_in)
       collision_neighbor_out = collision_neighbor_in.update(
-        pos_for_neighbor, box=next_box)
-      state_out = apply_fn(state_in, neighbor=collision_neighbor_out)
-      curr_time = _state_time_from_step(state_out, dt=dt, t0=shear_t0)
-      curr_box = box_of(t=curr_time)
-      collision_neighbor_out = collision_neighbor_out.update(
-        state_out.position, box=curr_box)
+        state_out.position, box=simulate.shear_box(box_of, state_out))
       return state_out, collision_neighbor_out
 
     def run_one_step(state_in, collision_neighbor_in, interaction_neighbor_in):
@@ -443,8 +427,8 @@ def _build_run_kernels(
     def evaluate_stress(state_in, interaction_neighbor_in):
       step = _state_step(state_in, dt=dt, t0=shear_t0)
       curr_time = _state_time_from_step(state_in, dt=dt, t0=shear_t0)
-      curr_box = box_of(t=curr_time)
-      strain = jnp.asarray(shear_rate, dtype=curr_time.dtype) * curr_time
+      curr_box = simulate.shear_box(box_of, state_in)
+      strain = state_in.shear_flip[0] + state_in.shear_tilt[0]
       stress_col = state_in.stress
       stress_virial = stress_fn(
         state_in.position,
@@ -465,7 +449,7 @@ def _build_run_kernels(
     def _evaluate_stress_without_pair_potential(state_in):
       step = _state_step(state_in, dt=dt, t0=shear_t0)
       curr_time = _state_time_from_step(state_in, dt=dt, t0=shear_t0)
-      strain = jnp.asarray(shear_rate, dtype=curr_time.dtype) * curr_time
+      strain = state_in.shear_flip[0] + state_in.shear_tilt[0]
       stress_col = state_in.stress
       stress_virial = jnp.zeros_like(stress_col)
       return step, curr_time, strain, stress_col, stress_virial, stress_col
@@ -624,7 +608,6 @@ def _run_single(args, wall_start: float):
 
   displacement, shift, box_of = space.shearing(
     base_box,
-    shear_schedule=shear_schedule,
     fractional_coordinates=True,
     remap=True,
   )
@@ -839,7 +822,6 @@ def _run_single(args, wall_start: float):
   params_path = _write_params_json(out_dir, params)
   _CONSOLE.info(f'Wrote parameters to {params_path}')
 
-  dump_box_fn = _build_reduced_xy_box_fn(np.asarray(base_box, dtype=float), shear_rate)
   base_box_np = np.asarray(base_box, dtype=float)
   dumper = RunDumper(
     out_dir,
@@ -848,7 +830,6 @@ def _run_single(args, wall_start: float):
     dt,
     args.traj_every,
     args.stress_every,
-    box_fn=dump_box_fn,
     base_box=base_box_np,
     shear_rate=shear_rate,
     time_offset=shear_t0,
@@ -888,7 +869,7 @@ def _run_single(args, wall_start: float):
     )
     # `box` is the physical/reference box at t0; `build_box` is the
     # worst-remap envelope used only for conservative cell-list sizing.
-    box_t0 = box_of(t=shear_t0)
+    box_t0 = simulate.shear_box(box_of, state)
     collision_build_box = jnp.asarray(
       collision_build_box_info['box'], dtype=base_box.dtype)
     collision_neighbor = _allocate_probe_sized_neighbor(
@@ -942,6 +923,8 @@ def _run_single(args, wall_start: float):
         None,
         np.asarray(state.position, dtype=float)[np.newaxis],
         traj_steps=np.array([0], dtype=np.int64),
+        traj_shear_flips=np.asarray(state.shear_flip)[np.newaxis],
+        traj_shear_tilts=np.asarray(state.shear_tilt)[np.newaxis],
         stress_components={
           'stress_col': out_stresses_col,
           'stress_virial': out_stresses_virial,
@@ -996,9 +979,15 @@ def _run_single(args, wall_start: float):
         out_traj_step = int(np.asarray(_state_step(state, dt=dt, t0=shear_t0)))
         out_traj_steps = np.array([out_traj_step], dtype=np.int64)
         out_traj_positions = np.asarray(state.position, dtype=float)[np.newaxis]
+        out_traj_flips = np.asarray(state.shear_flip)[np.newaxis]
+        out_traj_tilts = np.asarray(state.shear_tilt)[np.newaxis]
       else:
         out_traj_steps = None
         out_traj_positions = None
+        out_traj_flips = None
+        out_traj_tilts = None
+        out_traj_flips = np.asarray(state.shear_flip)[np.newaxis]
+        out_traj_tilts = np.asarray(state.shear_tilt)[np.newaxis]
 
       if emit_stress or emit_traj:
         dumper.dump(
@@ -1008,6 +997,8 @@ def _run_single(args, wall_start: float):
           None,
           out_traj_positions,
           traj_steps=out_traj_steps,
+          traj_shear_flips=out_traj_flips,
+          traj_shear_tilts=out_traj_tilts,
           stress_components={
             'stress_col': out_stresses_col,
             'stress_virial': out_stresses_virial,
@@ -1019,7 +1010,7 @@ def _run_single(args, wall_start: float):
 
     final_step = int(np.asarray(_state_step(state, dt=dt, t0=shear_t0)))
     final_time = float(final_step * dt + shear_t0)
-    final_box = np.asarray(dump_box_fn(t=final_time), dtype=float)
+    final_box = np.asarray(simulate.shear_box(box_of, state), dtype=float)
     pos_frac = np.mod(np.asarray(state.position, dtype=float), 1.0)
     pos_real = np.asarray(pos_frac @ final_box.T, dtype=float)
 
@@ -1208,7 +1199,6 @@ def _run_batch(args, wall_start: float):
 
   displacement, shift, box_of = space.shearing(
     base_box,
-    shear_schedule=shear_schedule,
     fractional_coordinates=True,
     remap=True,
   )
@@ -1378,8 +1368,6 @@ def _run_batch(args, wall_start: float):
   else:
     batched_evaluate_stress = jit(jax.vmap(evaluate_stress, in_axes=(0, None)))
 
-  dump_box_fn = _build_reduced_xy_box_fn(np.asarray(base_box, dtype=float), shear_rate)
-  box_t0 = box_of(t=shear_t0)
   collision_build_box = jnp.asarray(
     collision_build_box_info['box'], dtype=base_box.dtype)
   interaction_build_box = None
@@ -1483,7 +1471,6 @@ def _run_batch(args, wall_start: float):
           dt,
           args.traj_every,
           args.stress_every,
-          box_fn=dump_box_fn,
           base_box=base_box_np,
           shear_rate=shear_rate,
           time_offset=shear_t0,
@@ -1494,6 +1481,7 @@ def _run_batch(args, wall_start: float):
       )
 
       state = init_fn(prepared_run.run_key, prepared_run.R0)
+      box_t0 = simulate.shear_box(box_of, state)
       collision_neighbor_api_extra_capacity = _neighbor_api_extra_capacity(
         absolute_extra_capacity=collision_neighbor_extra_capacity,
         n_particles=state.position.shape[0],
@@ -1569,6 +1557,8 @@ def _run_batch(args, wall_start: float):
           None,
           np.asarray(state.position[run_index], dtype=float)[np.newaxis],
           traj_steps=np.array([0], dtype=np.int64),
+          traj_shear_flips=np.asarray(state.shear_flip[run_index])[np.newaxis],
+          traj_shear_tilts=np.asarray(state.shear_tilt[run_index])[np.newaxis],
           stress_components={
             'stress_col': out_stresses_col,
             'stress_virial': out_stresses_virial,
@@ -1649,9 +1639,15 @@ def _run_batch(args, wall_start: float):
           if emit_traj:
             out_traj_steps = np.array([int(step_values[run_index])], dtype=np.int64)
             out_traj_positions = positions_np[run_index][np.newaxis]
+            out_traj_flips = np.asarray(state.shear_flip[run_index])[np.newaxis]
+            out_traj_tilts = np.asarray(state.shear_tilt[run_index])[np.newaxis]
           else:
             out_traj_steps = None
             out_traj_positions = None
+            out_traj_flips = None
+            out_traj_tilts = None
+            out_traj_flips = np.asarray(state.shear_flip)[np.newaxis]
+            out_traj_tilts = np.asarray(state.shear_tilt)[np.newaxis]
 
           dumper.dump(
             out_stress_times,
@@ -1660,6 +1656,8 @@ def _run_batch(args, wall_start: float):
             None,
             out_traj_positions,
             traj_steps=out_traj_steps,
+            traj_shear_flips=out_traj_flips,
+            traj_shear_tilts=out_traj_tilts,
             stress_components={
               'stress_col': out_stresses_col,
               'stress_virial': out_stresses_virial,
@@ -1673,7 +1671,8 @@ def _run_batch(args, wall_start: float):
     for run_index, prepared_run in enumerate(prepared_runs):
       final_step = int(final_steps[run_index])
       final_time = float(final_step * dt + shear_t0)
-      final_box = np.asarray(dump_box_fn(t=final_time), dtype=float)
+      final_box = np.asarray(
+        simulate.shear_box(box_of, state.shear_tilt[run_index]), dtype=float)
       pos_frac = np.mod(np.asarray(state.position[run_index], dtype=float), 1.0)
       pos_real = np.asarray(pos_frac @ final_box.T, dtype=float)
 

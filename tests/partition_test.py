@@ -619,16 +619,15 @@ class NeighborListTest(test_util.JAXMDTestCase):
         self.assertTrue(jnp.any(nbrs.cell_size_too_small))
 
   def test_build_box_separates_reference_and_cell_sizing(self):
-    B = np.diag(np.array([6.2, 6.0, 6.0], dtype=f32))
+    B = np.diag(np.array([6.2, 6.2, 6.0], dtype=f32))
     disp, _, box_of = space.shearing(
       B,
-      shear_schedule=lambda t: t,
       fractional_coordinates=True,
       remap=True,
     )
     neighbor_fn = partition.neighbor_list(
       disp,
-      box=box_of(t=0.0),
+      box=box_of(gamma=0.0),
       r_cutoff=1.9,
       dr_threshold=0.0,
       capacity_multiplier=2.5,
@@ -637,7 +636,7 @@ class NeighborListTest(test_util.JAXMDTestCase):
     )
     key = random.PRNGKey(17)
     R = random.uniform(key, (48, 3), dtype=f32)
-    current_box = box_of(t=0.0)
+    current_box = box_of(gamma=0.0)
     worst_box = box_of(gamma={'xy': -0.5, 'xz': 0.0, 'yz': 0.0})
 
     nbr_default = neighbor_fn.allocate(R, box=current_box)
