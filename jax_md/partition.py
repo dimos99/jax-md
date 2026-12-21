@@ -161,6 +161,13 @@ def _cell_dimensions(spatial_dimension: int,
   return box_size, cell_size, cells_per_side, int(cell_count)
 
 
+def _cell_indices(position: Array, cell_size: Array,
+                  cells_per_side: Array) -> Array:
+  """Bin periodic positions, including those rounded to the upper box face."""
+  indices = jnp.floor(position / cell_size).astype(i32)
+  return jnp.mod(indices, cells_per_side)
+
+
 def count_cell_filling(position: Array,
                        box_size: Box,
                        minimum_cell_size: float) -> Array:
@@ -171,7 +178,7 @@ def count_cell_filling(position: Array,
 
   hash_multipliers = _compute_hash_constants(dim, cells_per_side)
 
-  particle_index = jnp.array(position / cell_size, dtype=i32)
+  particle_index = _cell_indices(position, cell_size, cells_per_side)
   particle_hash = jnp.sum(particle_index * hash_multipliers, axis=1)
 
   filling = ops.segment_sum(jnp.ones_like(particle_hash),
@@ -355,7 +362,7 @@ def cell_list(box_size: Box,
       cell_kwargs[k] = empty_kwarg_value * jnp.ones(
           (cell_count * cell_capacity,) + kwarg_shape, v.dtype)
     #  pytype: enable=attribute-error
-    indices = jnp.array(position / cell_size, dtype=i32)
+    indices = _cell_indices(position, cell_size, cells_per_side)
     hashes = jnp.sum(indices * hash_multipliers, axis=1)
 
     # Copy the particle data into the grid. Here we use a trick to allow us to
